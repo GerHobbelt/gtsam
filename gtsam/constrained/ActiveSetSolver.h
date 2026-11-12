@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,21 @@ namespace gtsam {
 class GTSAM_EXPORT ActiveSetSolverParams {
  public:
   using shared_ptr = std::shared_ptr<ActiveSetSolverParams>;
+
+  /// Formulation used by optimize(); independent of the numerical backend.
+  enum class QpFormulation { Primal, Dual, Automatic };
+
+  /** Primal preserves feasible active-set descent. Dual starts with nonnegative
+   * multipliers and permits primal-infeasible initial values. Automatic chooses
+   * Dual for cold starts and retains the formulation of a converged warm start
+   * whose supplied point is feasible. Equality-only and fully fixed problems
+   * use Primal. Singular reduced proximal curvature falls back to Primal during
+   * setup only. Explicit
+   * Dual requires invertible reduced curvature (positive regularization permits
+   * semidefinite objectives). LPs resolve Automatic to Primal and reject Dual.
+   * computeFeasibleStep() always uses Primal.
+   */
+  QpFormulation qpFormulation = QpFormulation::Automatic;
 
   /// Strategy used to solve equality-constrained QP active-set subproblems.
   enum class QpSubproblemSolver {
@@ -46,7 +62,7 @@ class GTSAM_EXPORT ActiveSetSolverParams {
     Dense
   };
 
-  /** How a cold QP selects its initial point and working set. All modes keep
+  /** How a cold Primal QP selects its initial point and working set. All modes keep
    * the original objective and constraints; only the last mode may move the
    * supplied point. An explicit working-set warm start bypasses these modes.
    */
@@ -62,8 +78,8 @@ class GTSAM_EXPORT ActiveSetSolverParams {
     FeasibleStepThenProjectedGradient
   };
 
-  /// Maximum number of main active-set or proximal iterations, including the
-  /// preliminary face solve in FeasibleStepThenProjectedGradient.
+  /// Maximum number of main working solves across active-set/proximal iterations,
+  /// including the preliminary face solve in FeasibleStepThenProjectedGradient.
   size_t maxIterations = 1000;
   /// Distance at which an inequality is initially considered active.
   double activeTolerance = 1e-7;
@@ -80,11 +96,19 @@ class GTSAM_EXPORT ActiveSetSolverParams {
   double regularization = 1e-9;
   /// Maximum residual accepted from the cold-start feasibility phase.
   double phaseOneFeasibilityTolerance = 1e-6;
+  /// Numerical backend, defaulting to Sparse independently of formulation.
   QpSubproblemSolver qpSubproblemSolver = QpSubproblemSolver::Sparse;
-  /// Reuse sparse QP elimination across working-set and objective RHS changes.
+  /** Reduce Dense QPs to permanent equality-feasible coordinates before solving.
+   * When false, keep the original coordinates and enforce equalities in the
+   * working factorization. Applies to both Primal and Dual; ignored by Sparse.
+   */
+  bool projectDenseQpEqualities = true;
+  /// Reuse primal sparse elimination across working-set and objective RHS changes.
+  /// Dual uses its own fixed-factorization cache regardless of this option.
   /// A proximal-center change uses cached triangular solves without elimination.
   bool useIncrementalSparseQp = true;
-  /** Cold QP initialization, shared by optimize() and computeFeasibleStep().
+  /** Primal initialization for optimize() and computeFeasibleStep(). Ignored
+   * by dual optimization; computeFeasibleStep() always honors this option.
    * FeasibleStepThenProjectedGradient requires a fully feasible starting point
    * and counts its single face-solve attempt against maxIterations. Both
    * projection modes solve independent tangent-cone components; each auxiliary
@@ -122,6 +146,9 @@ class GTSAM_EXPORT ActiveSetSolverState {
  public:
   using shared_ptr = std::shared_ptr<ActiveSetSolverState>;
 
+  /// Actual optimization formulation, resolved once during setup.
+  ActiveSetSolverParams::QpFormulation qpFormulation =
+      ActiveSetSolverParams::QpFormulation::Primal;
   Values values;
   std::vector<Vector> equalityMultipliers;
   std::vector<Vector> inequalityMultipliers;
@@ -187,9 +214,10 @@ class GTSAM_EXPORT ActiveSetSolver {
       const LpProblem& problem,
       Params::shared_ptr params = std::make_shared<Params>());
 
-  /** Optimize from finite, inequality-feasible values. Equality constraints
-   * are enforced by the working subproblems. The two-stage initialization mode
-   * additionally requires the supplied point to satisfy the equalities.
+  /** Optimize from finite values, inequality-feasible when using Primal.
+   * Equality constraints are enforced by the working subproblems. Primal
+   * two-stage initialization additionally requires equality-feasible values.
+   * Dual accepts infeasible values as a proximal center and skips initialization.
    */
   Values optimize(const Values& initialValues) const;
 
@@ -202,10 +230,12 @@ class GTSAM_EXPORT ActiveSetSolver {
   std::pair<Values, State> optimizeWithState(const Values& initialValues,
                                              const State& warmStart) const;
 
-  /** Find a vector-valued feasible point and optimize. */
+  /** Optimize from a zero proximal center with Dual, or find a vector-valued
+   * feasible point before Primal optimization. */
   Values optimize() const;
 
-  /** Find a vector-valued feasible point, optimize, and return final state. */
+  /** Optimize with the selected formulation and return the final state. Dual
+   * starts from a zero proximal center; Primal first finds a feasible point. */
   std::pair<Values, State> optimizeWithState() const;
 
   /**
@@ -277,9 +307,19 @@ class GTSAM_EXPORT ActiveSetSolver {
   SparseConstraintData constraints_;
   std::shared_ptr<DenseQpWorkspace> denseQpWorkspace_;
 
-  /// Run the active-set loop from the supplied initial values and state.
+  /// Resolve formulation and prepare equality-constrained dual algebra once.
+  bool prepareDualQp(SolveWorkspace* workspace, bool preferPrimal = false) const;
+
+  /// Reject malformed row masks, multiplier blocks, or unresolved formulations.
+  void validateWarmStart(const State& warmStart) const;
+  /// Optimize dual multipliers, recentering until the original QP is certified.
+  std::pair<Values, State> optimizeDualQp(const Values& initialValues,
+      const State* warmStart, SolveWorkspace* workspace) const;
+
+  /// Run the active-set loop with this call's feasibility/initialization cache.
   std::pair<Values, State> optimizeWithState(const Values& initialValues,
-                                             const State* warmStart) const;
+                                             const State* warmStart,
+                                             SolveWorkspace* workspace) const;
   /// Advance the active set using this optimization call's backend caches.
   InternalState iterate(const InternalState& state,
                         SolveWorkspace* workspace) const;
@@ -340,22 +380,35 @@ class GTSAM_EXPORT ActiveSetSolver {
                                      SolveWorkspace* workspace) const;
   /// Assemble A_active^T lambda = gradient for the original or proximal QP.
   /// A nonnull center adds regularization * (values - center) to the gradient.
+  /// An optional original gradient reuses this same candidate evaluation.
   GaussianFactorGraph buildDualGraph(
       const SparseConstraintData& constraints,
       const std::vector<bool>& activeInequalityRows, const VectorValues& values,
-      const VectorValues* proximalCenter = nullptr) const;
+      const VectorValues* proximalCenter = nullptr,
+      const VectorValues* originalGradient = nullptr) const;
   /// Decide when a working-set point is ready for a multiplier check.
   bool shouldInspectOptimality(const InternalState& state,
                                const VectorValues& candidate) const;
+  /** Reuse the dense primal LDLT and permanent equality factors for multipliers.
+   * Return false when dependent rows or proximal-only stationarity require
+   * graph recovery. Share the exact original gradient with the final checks.
+   */
+  bool recoverDenseMultipliers(const VectorValues& candidate,
+                               const SolveWorkspace& workspace,
+                               VectorValues* originalGradient,
+                               VectorValues* duals) const;
   /// Recover original-QP multipliers, or return false for a proximal-only step.
   bool recoverMultipliers(const InternalState& state,
                            const VectorValues& candidate,
                            SolveWorkspace* workspace,
-                           VectorValues* duals) const;
+                           VectorValues* duals,
+                           VectorValues* originalGradient) const;
   /// Certify the original QP's primal residual, stationarity, and gap.
+  /// A supplied gradient belongs to these exact values, within this iteration.
   bool originalQpKktSatisfied(const VectorValues& values,
                                const std::vector<bool>& activeRows,
-                               const VectorValues& duals) const;
+                               const VectorValues& duals,
+                               const VectorValues* originalGradient = nullptr) const;
   /// Line-search toward a working-set point and add the first blocking row.
   void moveTowardCandidate(const InternalState& state,
                            const VectorValues& candidate,
@@ -364,6 +417,8 @@ class GTSAM_EXPORT ActiveSetSolver {
   Vector objectiveGradient(Key key, const VectorValues& values) const;
 
   // Internal helpers: dense QP subproblems.
+  /// Prepare one per-call Dense backend, shared from feasibility through solving.
+  void prepareDenseWorkspace(SolveWorkspace* workspace) const;
   /// Flatten vector values using the dense workspace ordering.
   Vector vectorValuesToDenseVector(const VectorValues& values) const;
   /// Recover vector values from the dense workspace ordering.
@@ -389,7 +444,16 @@ class GTSAM_EXPORT ActiveSetSolver {
    * of objective coupling. Strict inward derivatives release rows; all original
    * constraints remain in the main solve.
    */
-  void initializeProjectedGradient(InternalState* state) const;
+  void initializeProjectedGradient(InternalState* state,
+                                    SolveWorkspace* workspace) const;
+  /** Project one component through the existing Dense active-set solver in
+   * cached equality-free tangent coordinates. Preserve its gradient scale and
+   * iteration budget, then check the lifted direction against original rows.
+   */
+  Values projectDenseGradient(
+      const VectorValues& gradient, const std::set<Key>& keys,
+      const std::vector<size_t>& rows, double scale,
+      SolveWorkspace* workspace) const;
   /** Preserve supplied values and select warm-start rows or all tight rows.
    * The QP initialization strategy is applied separately by initializeQp().
    */
@@ -399,9 +463,10 @@ class GTSAM_EXPORT ActiveSetSolver {
   State buildPublicState(const InternalState& state,
                          const Values& prototype) const;
   /// Find a feasible starting point for a vector-valued problem.
-  Values findVectorFeasiblePoint() const;
-  /// Try the sparse QP's minimum-norm projection onto its equalities.
-  bool tryEqualityProjection(const Values& zeroValues, Values* feasible) const;
+  Values findVectorFeasiblePoint(SolveWorkspace* workspace) const;
+  /// Reuse Dense equality preparation, or solve the sparse minimum-norm graph.
+  bool tryEqualityProjection(const Values& zeroValues, Values* feasible,
+                              SolveWorkspace* workspace) const;
   /// Solve phase one and discard its synthetic slack variable.
   Values solvePhaseOne(const Values& zeroValues) const;
 };

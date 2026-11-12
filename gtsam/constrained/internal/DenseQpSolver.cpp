@@ -9,7 +9,7 @@
  * @file DenseQpSolver.cpp
  * Production dense working-system algebra used by ActiveSetSolver.
  *
- * This file isolates packed dense QR factorizations, constraint-row updates,
+ * This file isolates square-root objective factors, working LDLT updates,
  * and cached RHS solves from the shared active-set iteration. Its cached
  * null-space solver handles singular objective curvature and difficult working
  * constraints while retaining checks on every selected original row.
@@ -21,9 +21,10 @@
 
 #include <gtsam/constrained/internal/DenseQpSolver.h>
 #include <gtsam/constrained/internal/DenseQpEqualityProjection.h>
+#include <gtsam/linear/internal/ConstrainedQR.h>
 
 #include <Eigen/QR>
-#include <Eigen/Jacobi>
+#include <Eigen/Cholesky>
 #include <algorithm>
 #include <iterator>
 #include <cmath>
@@ -65,7 +66,10 @@ struct DenseQpSolver::Impl {
   Matrix objective;
   bool objectiveReady = false, invertible = false, workingReady = false;
   Eigen::ColPivHouseholderQR<Matrix> objectiveQr;
-  Matrix objectiveR, directions, workingR;
+  Eigen::PermutationMatrix<Eigen::Dynamic, Eigen::Dynamic> objectivePermutation;
+  bool nativeCholesky = false;
+  Matrix objectiveR, workingNormals, workingL;
+  Vector workingD, workingMultipliers;
   Vector unconstrainedTarget;
   std::vector<size_t> activeRows, basis;
   std::vector<Vector> transformed;
@@ -80,9 +84,17 @@ struct DenseQpSolver::Impl {
   };
   std::unique_ptr<NullspaceSystem> nullspaceCache;
 
+  // Full-coordinate dual factors retain exact equality pivots. Their zero
+  // variances suppress motion across equalities without constructing Z or H.
+  Eigen::ColPivHouseholderQR<Matrix> equalityQr;
+  Vector equalityScales, equalityPoint, dualPoint, dualVariances;
+  Matrix dualR;
+  bool equalitiesReady = false, constrainedDualReady = false;
 
-  explicit Impl(const DenseQpData& source)
-      : original(source), projection(projectDenseQpEqualities(source)),
+
+  explicit Impl(const DenseQpData& source, bool projectEqualities)
+      : original(source), projection(projectEqualities
+            ? projectDenseQpEqualities(source) : std::nullopt),
         data(projection ? projection->reduced : source) {
     if (projection)
       statistics.numericalFactorizations += projection->numericalFactorizations;
@@ -93,6 +105,69 @@ struct DenseQpSolver::Impl {
     objective.topRows(data.jacobian.rows()) = data.jacobian;
     if (extra) objective.bottomRows(n).diagonal().setConstant(
         std::sqrt(data.regularization));
+  }
+
+  // Factor normalized E^T for rank, affine consistency and original-row
+  // multiplier recovery. Only its range is used, never its nullspace.
+  void prepareEqualities() {
+    if (equalitiesReady) return;
+    Matrix normals = data.normals.topRows(data.equalities);
+    equalityScales.resize(data.equalities);
+    for (size_t row = 0; row < data.equalities; ++row) {
+      const double norm = normals.row(row).stableNorm();
+      equalityScales(row) = norm > 0 ? norm : 1;
+      normals.row(row) /= equalityScales(row);
+    }
+    equalityQr.compute(normals.transpose());
+    ++statistics.numericalFactorizations;
+    const Eigen::Index n = data.linear.size(), rank = equalityQr.rank();
+    const Vector bounds = data.bounds.head(data.equalities).cwiseQuotient(equalityScales);
+    const Vector ordered = equalityQr.colsPermutation().transpose() * bounds;
+    Vector coordinates = Vector::Zero(n);
+    coordinates.head(rank) = equalityQr.matrixR().topLeftCorner(rank, rank)
+        .transpose().triangularView<Eigen::Lower>().solve(ordered.head(rank));
+    equalityPoint = equalityQr.householderQ() * coordinates;
+    checkDenseQpOriginalWorkingSet(original, equalityPoint,
+        std::vector<bool>(original.bounds.size() - original.equalities, false));
+    equalitiesReady = true;
+  }
+
+  bool prepareConstrainedDual() {
+    if (constrainedDualReady) return dualR.cols() != 0;
+    prepareEqualities();
+    const Eigen::Index n = data.linear.size(), finite = objective.rows();
+    Matrix augmented(finite + data.equalities, n + 1);
+    augmented.topLeftCorner(finite, n) = objective;
+    augmented.col(n).head(finite) = target(Vector::Zero(n));
+    for (size_t row = 0; row < data.equalities; ++row) {
+      augmented.row(finite + row).head(n) = data.normals.row(row) / equalityScales(row);
+      augmented(finite + row, n) = data.bounds(row) / equalityScales(row);
+    }
+    Vector sigmas = Vector::Ones(augmented.rows());
+    sigmas.tail(data.equalities).setZero();
+    const auto model = noiseModel::internal::constrainedQR(
+        augmented, sigmas, Vector::Constant(augmented.rows(), 1000));
+    ++statistics.numericalFactorizations;
+    ++statistics.objectiveFactorizations;
+    constrainedDualReady = true;
+    if (model->dim() != size_t(n)) return false;
+    dualR = augmented.topLeftCorner(n, n).triangularView<Eigen::Upper>();
+    dualVariances = model->sigmas().array().square().matrix();
+    // A hard-pivot rank disagreement is numerical ambiguity, not curvature.
+    if ((dualVariances.array() == 0).count() != equalityQr.rank()) {
+      dualR.resize(0, 0);
+      return false;
+    }
+    dualPoint = dualR.triangularView<Eigen::Upper>().solve(augmented.col(n).head(n));
+    checkDenseQpOriginalWorkingSet(original, dualPoint,
+        std::vector<bool>(original.bounds.size() - original.equalities, false));
+    return true;
+  }
+
+  Vector constrainedResponse(const Vector& forcing) const {
+    Vector forward = dualR.transpose().triangularView<Eigen::Lower>().solve(forcing);
+    forward.array() *= dualVariances.array();
+    return dualR.triangularView<Eigen::Upper>().solve(forward);
   }
 
   // All row identities survive numerical basis selection, including redundant
@@ -167,11 +242,31 @@ struct DenseQpSolver::Impl {
   // Curvature is fixed for the entire optimization call. QR preserves supplied
   // square roots; transformed normals are computed only when first needed.
   void prepareObjective() {
+    if (data.nativeHessian.size()) {
+      Matrix hessian = data.nativeHessian;
+      hessian.diagonal().array() += data.regularization;
+      Eigen::LLT<Matrix> cholesky(hessian);
+      ++statistics.numericalFactorizations;
+      if (cholesky.info() == Eigen::Success) {
+        objectiveR = cholesky.matrixU();
+        objectivePermutation.setIdentity(hessian.rows());
+        nativeCholesky = invertible = objectiveReady = true;
+        ++statistics.objectiveFactorizations;
+        ++statistics.choleskyFactorizations;
+        transformed.resize(data.bounds.size());
+        scales.resize(data.bounds.size());
+        unconstrainedTarget = objectiveR * nativeMinimum(Vector::Zero(hessian.rows()),
+                                                         Vector::Zero(hessian.rows()));
+        return;
+      }
+      // A failed native factorization retains the supplied square-root root.
+    }
     objectiveQr.compute(objective);
     ++statistics.numericalFactorizations;
     ++statistics.objectiveFactorizations;
     invertible = objectiveQr.rank() == objective.cols();
     objectiveReady = true;
+    objectivePermutation = objectiveQr.colsPermutation();
     transformed.resize(data.bounds.size());
     scales.resize(data.bounds.size());
     if (!invertible) return;
@@ -181,14 +276,36 @@ struct DenseQpSolver::Impl {
     unconstrainedTarget = (objectiveQr.householderQ().adjoint() *
                            target(Vector::Zero(n))).head(n);
     unconstrainedTarget += objectiveR.transpose().triangularView<Eigen::Lower>()
-        .solve(Vector(objectiveQr.colsPermutation().transpose() * data.linear));
+        .solve(Vector(objectivePermutation.transpose() * data.linear));
     // Preserve weak RHS information before working constraints are imposed.
-    const Vector value = objectiveQr.colsPermutation() *
+    const Vector value = objectivePermutation *
         objectiveR.triangularView<Eigen::Upper>().solve(unconstrainedTarget);
     const Vector refined = refineQrMinimum(objective, target(Vector::Zero(n)),
                                            data.linear, objectiveQr, value);
     unconstrainedTarget = objectiveR *
-        (objectiveQr.colsPermutation().transpose() * refined);
+        (objectivePermutation.transpose() * refined);
+  }
+
+  // Apply cached curvature without materializing an inverse. Native Hessians
+  // use the identity permutation; QR keeps its rank-revealing column order.
+  Vector inverseResponse(const Vector& forcing) const {
+    const Vector forward = objectiveR.transpose().triangularView<Eigen::Lower>()
+        .solve(Vector(objectivePermutation.transpose() * forcing));
+    return objectivePermutation * objectiveR.triangularView<Eigen::Upper>().solve(forward);
+  }
+
+  // Certify/refine against the original native Hessian rather than reconstruct
+  // normal equations from a square root. Only the requested proximal term is
+  // added, and center changes reuse both triangular factors.
+  Vector nativeMinimum(const Vector& center, const Vector& forcing) const {
+    const Vector linear = data.linear + forcing + data.regularization * center;
+    Vector value = inverseResponse(linear);
+    for (size_t refinement = 0; refinement < 2; ++refinement) {
+      const Vector residual = linear - data.nativeHessian * value -
+                              data.regularization * value;
+      value += inverseResponse(residual);
+    }
+    return value;
   }
 
   // In whitened coordinates curvature is the identity. No inverse matrix is
@@ -196,7 +313,7 @@ struct DenseQpSolver::Impl {
   const Vector& normal(size_t row) {
     if (transformed[row].size() == 0) {
       Vector value = objectiveR.transpose().triangularView<Eigen::Lower>().solve(
-          Vector(objectiveQr.colsPermutation().transpose() *
+          Vector(objectivePermutation.transpose() *
                  data.normals.row(row).transpose()));
       scales[row] = value.stableNorm();
       if (scales[row] == 0) scales[row] = 1;
@@ -206,68 +323,93 @@ struct DenseQpSolver::Impl {
     return transformed[row];
   }
 
-  // A pivoted rebuild chooses a numerical basis while retaining every active
-  // row identity for subsequent consistency checks and multiplier recovery.
+  // Solve the PSD Schur system from its unit triangular factors and pivots.
+  Vector solveWorking(const Vector& rhs) const {
+    Vector result = workingL.triangularView<Eigen::UnitLower>().solve(rhs);
+    result.array() /= workingD.array();
+    return workingL.transpose().triangularView<Eigen::UnitUpper>().solve(result);
+  }
+
+  // Border LDLT as in Arnstrom et al., IEEE TAC 2022, equations (14)-(15).
+  // Square-root residuals distinguish dependent rows from weak D pivots.
+  bool add(size_t row, bool countUpdate = true) {
+    const Vector& column = normal(row);
+    Vector lower = workingL.triangularView<Eigen::UnitLower>().solve(
+        Vector(workingNormals.transpose() * column));
+    lower.array() /= workingD.array();
+    Vector remainder = column - workingNormals * workingL.transpose()
+        .triangularView<Eigen::UnitUpper>().solve(lower);
+    // Compute D from the square-root residual rather than subtract nearly
+    // equal Gram terms. A second projection preserves weak independent rows.
+    Vector correction = workingL.triangularView<Eigen::UnitLower>().solve(
+        Vector(workingNormals.transpose() * remainder));
+    correction.array() /= workingD.array();
+    lower += correction;
+    remainder -= workingNormals * workingL.transpose()
+        .triangularView<Eigen::UnitUpper>().solve(correction);
+    const double length = remainder.stableNorm();
+    const double tolerance = 2 * std::numeric_limits<double>::epsilon() *
+                             data.linear.size();
+    if (length <= tolerance) { ++statistics.dependentRows; return true; }
+    const double pivot = length * length;
+    if (!std::isfinite(pivot) || basis.size() >= size_t(data.linear.size()))
+      return false;
+    const Eigen::Index rank = basis.size();
+    workingL.conservativeResize(rank + 1, rank + 1);
+    workingL.col(rank).head(rank).setZero();
+    workingL.row(rank).head(rank) = lower.transpose();
+    workingL(rank, rank) = 1;
+    workingD.conservativeResize(rank + 1);
+    workingD(rank) = pivot;
+    workingNormals.conservativeResize(Eigen::NoChange, rank + 1);
+    workingNormals.col(rank) = column;
+    basis.push_back(row);
+    if (countUpdate) ++statistics.rowAdditions;
+    return true;
+  }
+
+  // Build a row-ordered independent basis. Every original selected row remains
+  // in activeRows and is checked even when its multiplier gauge is redundant.
   void rebuild(const std::vector<size_t>& rows, const std::string& reason) {
     ++statistics.rebuildReasons[reason];
     ++statistics.workingRebuilds;
     basis.clear();
-    const Eigen::Index n = data.linear.size();
-    if (rows.empty()) {
-      directions.resize(n, 0); workingR.resize(0, 0); return;
+    workingNormals.resize(data.linear.size(), 0);
+    workingL.resize(0, 0); workingD.resize(0);
+    if (!rows.empty()) ++statistics.numericalFactorizations;
+    for (size_t row : rows) {
+      if (add(row, false)) continue;
+      buildNullspaceSystem(rows, "ambiguous_ldlt_pivot");
+      break;
     }
-    Matrix columns(n, rows.size());
-    for (size_t i = 0; i < rows.size(); ++i) columns.col(i) = normal(rows[i]);
-    Eigen::ColPivHouseholderQR<Matrix> qr(columns);
-    ++statistics.numericalFactorizations;
-    const Eigen::Index rank = qr.rank();
-    directions = qr.householderQ() * Matrix::Identity(n, rank);
-    workingR = qr.matrixR().topLeftCorner(rank, rank)
-                   .triangularView<Eigen::Upper>();
-    for (Eigen::Index i = 0; i < rank; ++i)
-      basis.push_back(rows[qr.colsPermutation().indices()(i)]);
-    statistics.dependentRows += rows.size() - rank;
   }
 
-  // Two orthogonal projections guard independent-row insertions against loss
-  // of orthogonality. Dependent rows remain selected; they add no basis column.
-  void add(size_t row) {
-    const Vector& column = normal(row);
-    Vector coefficients = directions.transpose() * column;
-    Vector remainder = column - directions * coefficients;
-    const Vector correction = directions.transpose() * remainder;
-    coefficients += correction;
-    remainder -= directions * correction;
-    const double length = remainder.stableNorm();
-    const double threshold = std::numeric_limits<double>::epsilon() *
-                             data.linear.size() * 2;
-    if (length <= threshold) { ++statistics.dependentRows; return; }
-    const Eigen::Index rank = basis.size();
-    workingR.conservativeResize(rank + 1, rank + 1);
-    workingR.col(rank).head(rank) = coefficients;
-    workingR.row(rank).head(rank).setZero();
-    workingR(rank, rank) = length;
-    directions.conservativeResize(Eigen::NoChange, rank + 1);
-    directions.col(rank) = remainder / length;
-    basis.push_back(row);
-    ++statistics.rowAdditions;
-  }
-
-  // Deleting a basis column creates one subdiagonal. Givens rotations restore
-  // triangular form and rotate the associated orthogonal directions in place.
+  // Deletion is a positive rank-one update of the trailing LDLT factors:
+  // Arnstrom et al., equations (16)-(17). No matrix inverse or rebuild occurs.
   void remove(size_t position) {
-    const Eigen::Index rank = basis.size();
-    Matrix shifted(rank, rank - 1);
-    shifted.leftCols(position) = workingR.leftCols(position);
-    shifted.rightCols(rank - position - 1) = workingR.rightCols(rank - position - 1);
-    for (Eigen::Index i = position; i + 1 < rank; ++i) {
-      Eigen::JacobiRotation<double> rotation;
-      rotation.makeGivens(shifted(i, i), shifted(i + 1, i));
-      shifted.applyOnTheLeft(i, i + 1, rotation.adjoint());
-      directions.applyOnTheRight(i, i + 1, rotation);
+    const Eigen::Index rank = basis.size(), remaining = rank - position - 1;
+    Vector update = workingL.col(position).tail(remaining);
+    double weight = workingD(position);
+    Matrix lower = Matrix::Identity(rank - 1, rank - 1);
+    lower.topLeftCorner(position, position) = workingL.topLeftCorner(position, position);
+    lower.bottomLeftCorner(remaining, position) = workingL.bottomLeftCorner(remaining, position);
+    lower.bottomRightCorner(remaining, remaining) = workingL.bottomRightCorner(remaining, remaining);
+    Vector diagonal(rank - 1);
+    diagonal.head(position) = workingD.head(position);
+    diagonal.tail(remaining) = workingD.tail(remaining);
+    for (Eigen::Index i = 0; i < remaining; ++i) {
+      const Eigen::Index index = position + i, trailing = remaining - i - 1;
+      const double previous = diagonal(index), component = update(i);
+      diagonal(index) += weight * component * component;
+      const double coefficient = weight * component / diagonal(index);
+      weight *= previous / diagonal(index);
+      update.tail(trailing) -= component * lower.col(index).tail(trailing);
+      lower.col(index).tail(trailing) += coefficient * update.tail(trailing);
     }
-    workingR = shifted.topRows(rank - 1);
-    directions.conservativeResize(Eigen::NoChange, rank - 1);
+    workingL = std::move(lower); workingD = std::move(diagonal);
+    workingNormals.middleCols(position, remaining) =
+        workingNormals.rightCols(remaining).eval();
+    workingNormals.conservativeResize(Eigen::NoChange, rank - 1);
     basis.erase(basis.begin() + position);
     ++statistics.rowRemovals;
   }
@@ -292,7 +434,11 @@ struct DenseQpSolver::Impl {
         remove(found - basis.begin());
       }
       if (exchange) rebuild(rows, "basis_release_with_redundant_rows");
-      else for (size_t row : added) add(row);
+      else for (size_t row : added) {
+        if (add(row)) continue;
+        buildNullspaceSystem(rows, "ambiguous_ldlt_pivot");
+        break;
+      }
     }
     activeRows = rows;
     workingReady = true;
@@ -304,23 +450,34 @@ struct DenseQpSolver::Impl {
     Vector target = unconstrainedTarget;
     if (data.regularization > 0)
       target += objectiveR.transpose().triangularView<Eigen::Lower>().solve(
-          Vector(objectiveQr.colsPermutation().transpose() *
+          Vector(objectivePermutation.transpose() *
                  (data.regularization * center)));
     Vector rhs(basis.size());
     for (size_t i = 0; i < basis.size(); ++i)
       rhs(i) = data.bounds(basis[i]) / scales[basis[i]] - normal(basis[i]).dot(target);
-    Vector value = target + directions *
-        workingR.transpose().triangularView<Eigen::Lower>().solve(rhs);
+    Vector multipliers = solveWorking(rhs);
+    Vector value = target + workingNormals * multipliers;
     Vector result;
     for (size_t attempt = 0; attempt < 3; ++attempt) {
-      result = objectiveQr.colsPermutation() *
+      result = objectivePermutation *
           objectiveR.triangularView<Eigen::Upper>().solve(value);
-      if (attempt == 2) break;
+      if (attempt == 2 || basis.empty()) break;
       for (size_t i = 0; i < basis.size(); ++i)
         rhs(i) = (data.bounds(basis[i]) - data.normals.row(basis[i]).dot(result)) /
                  scales[basis[i]];
-      value += directions * workingR.transpose().triangularView<Eigen::Lower>().solve(rhs);
+      // Exact residuals need no correction. An absolute cutoff would hide
+      // weak independent boundaries whose small residual still matters.
+      if (rhs.isZero(0)) break;
+      const Vector correction = solveWorking(rhs);
+      const Vector updated = value + workingNormals * correction;
+      // Avoid another back-substitution if rounding leaves the point unchanged.
+      if ((updated.array() == value.array()).all()) break;
+      multipliers += correction;
+      value = updated;
     }
+    workingMultipliers = Vector::Zero(data.bounds.size());
+    for (size_t i = 0; i < basis.size(); ++i)
+      workingMultipliers(basis[i]) = multipliers(i) / scales[basis[i]];
     return result;
   }
 
@@ -395,8 +552,10 @@ struct DenseQpSolver::Impl {
     ++statistics.solves;
     if (!objectiveReady) prepareObjective();
     const bool changed = !workingReady || rows != activeRows;
-    if (changed) nullspaceCache.reset();
-    else ++statistics.rhsOnlySolves;
+    if (changed) {
+      if (nullspaceCache) workingReady = false;
+      nullspaceCache.reset();
+    } else ++statistics.rhsOnlySolves;
     if (!invertible) {
       if (changed) buildNullspaceSystem(rows, "singular_objective");
       activeRows = rows; workingReady = true;
@@ -407,7 +566,10 @@ struct DenseQpSolver::Impl {
     if (nullspaceCache) value = solveNullspace(center);
     else {
       value = whitenedSolve(center);
-      try { check(value, rows); }
+      try {
+        check(value, rows);
+        return value;
+      }
       catch (const std::runtime_error&) {
         // A row change may trigger a controlled reference rebuild. An RHS-only
         // query must either solve with its caches or report numerical failure.
@@ -418,6 +580,54 @@ struct DenseQpSolver::Impl {
     }
     check(value, rows);
     return value;
+  }
+
+
+  // Working factors can propose a multiplier gauge. Original stationarity,
+  // gap, and (for dependent inequalities) signs decide whether it is usable.
+  bool canRecoverMultipliers() const {
+    if (!workingReady || nullspaceCache || (!invertible && data.linear.size()))
+      return false;
+    if (!projection && basis.empty()) return false;
+    return true;
+  }
+
+  // The primal LDLT supplied inequality multipliers; the retained equality QR
+  // supplies the rest. Original-gradient checks require no new factorization.
+  std::optional<Vector> multipliers(const Vector& value, const Vector& gradient,
+                                    double tolerance) const {
+    if (value.size() != original.linear.size() ||
+        gradient.size() != original.linear.size())
+      throw std::invalid_argument("Dense QP: invalid multiplier gradient size.");
+    if (!canRecoverMultipliers() || !gradient.allFinite()) return std::nullopt;
+    Vector result = Vector::Zero(original.bounds.size());
+    result.tail(workingMultipliers.size()) = workingMultipliers;
+    if (projection) {
+      const Vector remaining = gradient -
+          original.normals.bottomRows(workingMultipliers.size()).transpose() *
+              workingMultipliers;
+      result.head(original.equalities) = projection->multipliers(original, remaining);
+    }
+    // A nonunique gauge may certify optimality only with valid inequality
+    // signs. Otherwise preserve graph recovery and its constraint-release rule.
+    const size_t nonzero = std::count_if(activeRows.begin(), activeRows.end(),
+        [&](size_t row) { return !data.normals.row(row).isZero(0); });
+    if (nonzero > basis.size() &&
+        (result.tail(original.bounds.size() - original.equalities).array() > tolerance).any())
+      return std::nullopt;
+    // Match the graph recovery's threshold; the original-QP KKT certificate
+    // still makes the final decision using the original factors and values.
+    const double residual = (original.normals.transpose() * result - gradient)
+                                .lpNorm<Eigen::Infinity>();
+    const double threshold = std::max(1e-12, tolerance) *
+                             (1 + gradient.lpNorm<Eigen::Infinity>());
+    if (!result.allFinite() || !std::isfinite(residual) || residual > threshold)
+      return std::nullopt;
+    // Proximal multipliers need not certify the original QP. Retain graph
+    // recovery when their residual could spoil an acceptable absolute gap.
+    const double gap = value.dot(gradient) - original.bounds.dot(result);
+    if (!std::isfinite(gap) || std::abs(gap) > tolerance) return std::nullopt;
+    return result;
   }
 
 
@@ -432,6 +642,7 @@ struct DenseQpSolver::Impl {
       if (workingReady && rows == activeRows) ++statistics.rhsOnlySolves;
       activeRows = rows;
       workingReady = true;
+      workingMultipliers = Vector::Zero(data.bounds.size());
     } else {
       const Vector reducedCenter = projection->nullspace.transpose() *
                                    (center - projection->point);
@@ -443,8 +654,8 @@ struct DenseQpSolver::Impl {
 
 };
 
-DenseQpSolver::DenseQpSolver(const DenseQpData& data)
-    : impl_(std::make_unique<Impl>(data)) {}
+DenseQpSolver::DenseQpSolver(const DenseQpData& data, bool projectEqualities)
+    : impl_(std::make_unique<Impl>(data, projectEqualities)) {}
 DenseQpSolver::~DenseQpSolver() = default;
 const DenseQpSolver::Statistics& DenseQpSolver::statistics() const {
   return impl_->statistics;
@@ -452,6 +663,96 @@ const DenseQpSolver::Statistics& DenseQpSolver::statistics() const {
 Vector DenseQpSolver::solve(const std::vector<bool>& active, const Vector& center) {
   // Numerical state belongs to this call, never the owning factor graph.
   return impl_->solveOriginal(active, center);
+}
+
+const DenseQpEqualityProjection* DenseQpSolver::equalityProjection() const {
+  return impl_->projection ? &*impl_->projection : nullptr;
+}
+
+bool DenseQpSolver::canRecoverMultipliers() const {
+  return impl_->canRecoverMultipliers();
+}
+std::optional<Vector> DenseQpSolver::multipliers(const Vector& value,
+                                               const Vector& gradient,
+                                               double tolerance) const {
+  return impl_->multipliers(value, gradient, tolerance);
+}
+
+size_t DenseQpSolver::reducedDimension() const {
+  if (impl_->data.equalities != 0) {
+    impl_->prepareEqualities();
+    return impl_->data.linear.size() - impl_->equalityQr.rank();
+  }
+  return impl_->data.linear.size();
+}
+
+bool DenseQpSolver::prepareDual() {
+  (void)reducedDimension();
+  if (impl_->data.equalities) return impl_->prepareConstrainedDual();
+  if (impl_->data.linear.size() == 0) return true;
+  if (!impl_->objectiveReady) impl_->prepareObjective();
+  return impl_->invertible;
+}
+
+Vector DenseQpSolver::dualResponse(const Vector& forcing) const {
+  const auto& impl = *impl_;
+  if (impl.data.equalities) return impl.constrainedResponse(forcing);
+  const auto* projection = impl.projection ? &*impl.projection : nullptr;
+  const Vector reduced = projection
+      ? Vector(projection->nullspace.transpose() * forcing) : forcing;
+  if (reduced.size() == 0) return Vector::Zero(forcing.size());
+  const Vector response = impl.inverseResponse(reduced);
+  return projection ? Vector(projection->nullspace * response) : response;
+}
+
+Vector DenseQpSolver::solveDual(const Vector& center, const Vector& forcing) {
+  auto& impl = *impl_;
+  if (impl.nativeCholesky) {
+    ++impl.statistics.rhsOnlySolves;
+    return impl.nativeMinimum(center, forcing);
+  }
+  if (impl.data.equalities) {
+    Vector value = impl.dualPoint;
+    const Vector linear = impl.data.linear + forcing;
+    for (size_t refinement = 0; refinement < 3; ++refinement) {
+      const Vector gradient = impl.data.jacobian.transpose() *
+          (impl.data.rhs - impl.data.jacobian * value) + linear +
+          impl.data.regularization * (center - value);
+      value += impl.constrainedResponse(gradient);
+    }
+    checkDenseQpOriginalWorkingSet(impl.original, value,
+        std::vector<bool>(impl.original.bounds.size() - impl.original.equalities, false));
+    ++impl.statistics.rhsOnlySolves;
+    return value;
+  }
+  const auto* projection = impl.projection ? &*impl.projection : nullptr;
+  if (impl.data.linear.size() == 0) return projection->point;
+  const Vector reducedCenter = projection
+      ? Vector(projection->nullspace.transpose() * (center - projection->point))
+      : center;
+  const Vector reducedForcing = projection
+      ? Vector(projection->nullspace.transpose() * forcing) : forcing;
+  const Vector rhs = impl.target(reducedCenter);
+  Vector value = impl.objectiveQr.solve(rhs);
+  const Vector linear = impl.data.linear + reducedForcing;
+  value = refineQrMinimum(impl.objective, rhs, linear, impl.objectiveQr, value);
+  ++impl.statistics.rhsOnlySolves;
+  return projection ? Vector(projection->point + projection->nullspace * value)
+                    : value;
+}
+
+Vector DenseQpSolver::equalityMultipliers(const Vector& gradient) const {
+  if (impl_->data.equalities) {
+    const auto& qr = impl_->equalityQr;
+    const Eigen::Index rank = qr.rank();
+    const Vector rotated = qr.householderQ().adjoint() * gradient;
+    Vector ordered = Vector::Zero(impl_->data.equalities);
+    ordered.head(rank) = qr.matrixR().topLeftCorner(rank, rank)
+        .triangularView<Eigen::Upper>().solve(rotated.head(rank));
+    return Vector(qr.colsPermutation() * ordered).cwiseQuotient(impl_->equalityScales);
+  }
+  return impl_->projection ? impl_->projection->multipliers(impl_->original, gradient)
+                           : Vector();
 }
 
 }  // namespace internal

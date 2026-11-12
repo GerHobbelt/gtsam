@@ -23,6 +23,7 @@
 #include <gtsam/base/GenericValue.h>
 
 #include <Eigen/Eigenvalues>
+#include <Eigen/Cholesky>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -191,6 +192,8 @@ ActiveSetSolver::ActiveSetSolver(const LpProblem& problem,
     : problemType_(ProblemType::LP),
       lpProblem_(&problem),
       params_(params ? std::make_shared<Params>(*params) : std::make_shared<Params>()) {
+  if (params_->qpFormulation == Params::QpFormulation::Automatic)
+    params_->qpFormulation = Params::QpFormulation::Primal;
   initializeDimensions();
   validateParameters();
   initializeObjective();
@@ -243,6 +246,17 @@ void ActiveSetSolver::initializeDimensions() {
 
 /* ************************************************************************* */
 void ActiveSetSolver::validateParameters() const {
+  switch (params_->qpFormulation) {
+    case Params::QpFormulation::Primal:
+    case Params::QpFormulation::Dual:
+    case Params::QpFormulation::Automatic:
+      break;
+    default:
+      throw std::invalid_argument("ActiveSetSolver: unknown QP formulation.");
+  }
+  if (problemType_ == ProblemType::LP &&
+      params_->qpFormulation != Params::QpFormulation::Primal)
+    throw std::invalid_argument("ActiveSetSolver: LPs require Primal formulation.");
   // Reject unknown modes and QP-only initialization on an LP explicitly.
   switch (params_->qpInitialization) {
     case Params::QpInitialization::TightConstraints:
@@ -336,6 +350,19 @@ void ActiveSetSolver::packDenseObjective() {
   }
   data.jacobian = Matrix::Zero(rowCount + n, n);
   data.rhs = Vector::Zero(rowCount + n);
+  // Native positive-definite curvature needs neither an eigensquare root nor
+  // a subsequent QR. Test H before adding any proximal term, so regularization
+  // cannot hide nonconvexity. Weak pivots retain the rank-aware square-root path.
+  if (jacobians.empty() && constraints_.equalities.empty() && n > 0 &&
+      hessian.allFinite()) {
+    Eigen::LLT<Matrix> cholesky(hessian);
+    if (cholesky.info() == Eigen::Success &&
+        cholesky.rcond() > std::sqrt(std::numeric_limits<double>::epsilon())) {
+      data.jacobian = cholesky.matrixU();
+      data.nativeHessian = std::move(hessian);
+      return;
+    }
+  }
   packDenseJacobians(jacobians, workspace.keyOffsets, &data);
   packDenseHessian(hessian, rowCount);
 }
@@ -345,9 +372,18 @@ void ActiveSetSolver::packDenseHessian(const Matrix& hessian, size_t rowStart) {
   // Convert native PSD curvature once, retaining every positive eigenvalue.
   // Negative roundoff is clipped only within its computed backward-error scale.
   if (hessian.isZero(0)) return;
-  Eigen::SelfAdjointEigenSolver<Matrix> eigen(hessian);
   const double allowance = 64 * std::numeric_limits<double>::epsilon() *
                            hessian.rows() * hessian.norm();
+  // Diagonal native curvature already supplies its eigenvalues. Keep every
+  // nonzero off-diagonal coefficient on the general square-root path.
+  if (hessian.isDiagonal(0)) {
+    if (!hessian.diagonal().allFinite() || hessian.diagonal().minCoeff() < -allowance)
+      throw std::runtime_error("ActiveSetSolver: dense QP objective is not convex.");
+    denseQpWorkspace_->data.jacobian.middleRows(rowStart, hessian.rows())
+        .diagonal() = hessian.diagonal().cwiseMax(0).cwiseSqrt();
+    return;
+  }
+  Eigen::SelfAdjointEigenSolver<Matrix> eigen(hessian);
   if (eigen.info() != Eigen::Success || eigen.eigenvalues().minCoeff() < -allowance)
     throw std::runtime_error("ActiveSetSolver: dense QP objective is not convex.");
   denseQpWorkspace_->data.jacobian.middleRows(rowStart, hessian.rows()) =
