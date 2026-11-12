@@ -15,11 +15,13 @@
  * @author  Frank Dellaert
  */
 
+#include <gtsam/base/DSFMap.h>
 #include <gtsam/base/GenericValue.h>
 #include <gtsam/constrained/ActiveSetSolver.h>
 #include <gtsam/inference/Ordering.h>
 #include <gtsam/inference/VariableIndex.h>
 #include <gtsam/linear/GaussianBayesNet.h>
+#include <gtsam/linear/GaussianISAM2.h>
 #include <gtsam/linear/linearExceptions.h>
 
 #include <Eigen/Cholesky>
@@ -28,6 +30,7 @@
 #include <cmath>
 #include <iomanip>
 #include <limits>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <tuple>
@@ -53,9 +56,63 @@ struct ActiveSetSolver::DenseConstraintSystem {
   std::vector<Key> multiplierKeys;
 };
 
+// Orderings belong to one optimization call, so concurrent calls do not share
+// mutable caches. Active-row changes can change the dual graph's variable set;
+// primal keys normally stay fixed even as its factor connectivity changes.
+struct ActiveSetSolver::SparseWorkspace {
+  KeySet primalKeys, dualKeys;
+  Ordering primalOrdering, dualOrdering;
+  std::unique_ptr<GaussianISAM2> incrementalPrimal;
+  std::vector<std::optional<FactorIndex>> inequalityFactors;
+};
+
 namespace {
 
 constexpr double kMinimumDenseRegularization = 1e-6;
+
+// Preserve the existing runtime_error contract while distinguishing exhausted
+// auxiliary projection solves from numerical failure in computeFeasibleStep.
+struct IterationLimitError : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+
+/* ************************************************************************* */
+// Any complete ordering remains valid when only factor connectivity changes.
+// Recompute COLAMD only when graph variables enter or leave the working set.
+Ordering restrictOrdering(const Ordering& requested, const KeySet& keys) {
+  Ordering result;
+  for (Key key : requested)
+    if (keys.count(key)) result.push_back(key);
+  return result;
+}
+
+/* ************************************************************************* */
+const Ordering& cachedOrdering(const GaussianFactorGraph& graph, KeySet* keys,
+                               Ordering* ordering,
+                               const std::optional<Ordering>& requested = {}) {
+  const KeySet graphKeys = graph.keys();
+  if (graphKeys != *keys) {
+    *ordering = requested ? restrictOrdering(*requested, graphKeys)
+                          : Ordering::Colamd(graph);
+    *keys = graphKeys;
+  }
+  return *ordering;
+}
+
+/* ************************************************************************* */
+// Exclude arbitrary additive constants from relative gap scaling. The error
+// allowance covers cancellation in quadratic/linear terms at a floating-point
+// optimum; primal, dual-sign and stationarity checks remain independent.
+bool scaledGapSatisfied(double gap, double quadratic, double linear,
+                        double dualRhs, double dualRhsMagnitude, double tolerance) {
+  const double primal = 0.5 * quadratic + linear;
+  const double dual = -0.5 * quadratic + dualRhs;
+  const double scale = 1 + std::max(std::abs(primal), std::abs(dual));
+  const double roundoff = 64 * std::numeric_limits<double>::epsilon() *
+      (1 + std::abs(quadratic) + std::abs(linear) + dualRhsMagnitude);
+  return std::isfinite(gap) && std::isfinite(scale) &&
+         std::isfinite(roundoff) && std::abs(gap) <= tolerance * scale + roundoff;
+}
 
 /* ************************************************************************* */
 Vector DirectVectorOrMatrixValue(const Values& values, Key key) {
@@ -299,10 +356,12 @@ GaussianFactorGraph::EliminationResult eliminateDualWithGauge(
 
 /* ************************************************************************* */
 DualSolveResult solveRankDeficientDualGraph(const GaussianFactorGraph& graph,
+                                            const Ordering& ordering,
                                             double tolerance) {
   const auto scales = dualColumnScales(graph);
   DualSolveResult result;
   result.multipliers = graph.optimize(
+      ordering,
       [&](const GaussianFactorGraph& factors, const Ordering& frontals) {
         return eliminateDualWithGauge(factors, frontals, scales);
       });
@@ -315,6 +374,7 @@ DualSolveResult solveRankDeficientDualGraph(const GaussianFactorGraph& graph,
 
 /* ************************************************************************* */
 DualSolveResult SolveSparseDualGraph(const GaussianFactorGraph& graph,
+                                     const Ordering& ordering,
                                      double tolerance,
                                      bool checkStationarity = true) {
   if (graph.empty()) return {};
@@ -322,7 +382,7 @@ DualSolveResult SolveSparseDualGraph(const GaussianFactorGraph& graph,
     // The usual graph solve is faster, but a successful factorization alone
     // does not prove that an overdetermined stationarity equation is exact.
     DualSolveResult result;
-    result.multipliers = graph.optimize();
+    result.multipliers = graph.optimize(ordering);
     if (!checkStationarity) return result;
     double rhsNorm;
     std::tie(result.residual, rhsNorm) =
@@ -332,7 +392,8 @@ DualSolveResult SolveSparseDualGraph(const GaussianFactorGraph& graph,
   } catch (const IndeterminateSystemException&) {
     // The graph QR fallback fixes free multiplier coordinates clique by clique.
   }
-  DualSolveResult result = solveRankDeficientDualGraph(graph, tolerance);
+  DualSolveResult result =
+      solveRankDeficientDualGraph(graph, ordering, tolerance);
   if (!checkStationarity && !result.consistent())
     throw std::runtime_error("Multiplier graph QR: inconsistent stationarity");
   return result;
@@ -355,6 +416,30 @@ bool primalFeasible(const std::vector<Row>& equalities,
     if (!std::isfinite(residual) || residual > tolerance) return false;
   }
   return true;
+}
+
+/* ************************************************************************* */
+template <typename Row>
+double constraintViolation(const std::vector<Row>& equalities,
+                           const std::vector<Row>& inequalities,
+                           const VectorValues& values) {
+  double violation = 0;
+  for (const auto& row : equalities)
+    violation = std::max(violation, std::abs(RowResidual(*row.factor, values)));
+  for (const auto& row : inequalities)
+    violation = std::max(violation, RowResidual(*row.factor, values));
+  return violation;
+}
+
+/* ************************************************************************* */
+double maximumStep(const VectorValues& first, const VectorValues& second) {
+  double step = 0;
+  for (const auto& [key, value] : first) {
+    if (!value.allFinite() || !second.at(key).allFinite())
+      throw std::runtime_error("ActiveSetSolver: non-finite feasible step.");
+    step = std::max(step, (value - second.at(key)).lpNorm<Eigen::Infinity>());
+  }
+  return step;
 }
 
 /* ************************************************************************* */
@@ -422,11 +507,9 @@ ActiveSetSolver::ActiveSetSolver(const QpProblem& problem,
                                  Params::shared_ptr params)
     : problemType_(ProblemType::QP),
       qpProblem_(&problem),
-      params_(std::move(params)) {
-  if (!params_) {
-    params_ = std::make_shared<Params>();
-  }
+      params_(params ? std::make_shared<Params>(*params) : std::make_shared<Params>()) {
   initializeDimensions();
+  validateParameters();
   initializeObjective();
   initializeConstraints();
 }
@@ -436,11 +519,9 @@ ActiveSetSolver::ActiveSetSolver(const LpProblem& problem,
                                  Params::shared_ptr params)
     : problemType_(ProblemType::LP),
       lpProblem_(&problem),
-      params_(std::move(params)) {
-  if (!params_) {
-    params_ = std::make_shared<Params>();
-  }
+      params_(params ? std::make_shared<Params>(*params) : std::make_shared<Params>()) {
   initializeDimensions();
+  validateParameters();
   initializeObjective();
   initializeConstraints();
 }
@@ -487,6 +568,36 @@ void ActiveSetSolver::initializeDimensions() {
 }
 
 /* ************************************************************************* */
+void ActiveSetSolver::validateParameters() const {
+  // Reject unknown modes and QP-only initialization on an LP explicitly.
+  switch (params_->qpInitialization) {
+    case Params::QpInitialization::TightConstraints:
+    case Params::QpInitialization::ProjectedGradient:
+    case Params::QpInitialization::FeasibleStepThenProjectedGradient:
+      break;
+    default:
+      throw std::invalid_argument(
+          "ActiveSetSolver: unknown QP initialization.");
+  }
+  if (problemType_ == ProblemType::LP &&
+      params_->qpInitialization != Params::QpInitialization::TightConstraints)
+    throw std::invalid_argument(
+        "ActiveSetSolver: LPs require TightConstraints initialization.");
+  for (double value : {params_->activeTolerance, params_->stepTolerance,
+                       params_->feasibilityTolerance, params_->multiplierTolerance,
+                       params_->phaseOneFeasibilityTolerance, params_->regularization})
+    if (!std::isfinite(value) || value < 0)
+      throw std::invalid_argument("ActiveSetSolver: tolerances and regularization must be finite and nonnegative.");
+  if (!params_->ordering) return;
+  KeySet keys;
+  for (Key key : *params_->ordering)
+    if (!keyDims_.count(key) || !keys.insert(key).second)
+      throw std::invalid_argument("ActiveSetSolver: ordering has unknown or repeated keys.");
+  if (keys.size() != keyDims_.size())
+    throw std::invalid_argument("ActiveSetSolver: ordering must contain every problem key.");
+}
+
+/* ************************************************************************* */
 void ActiveSetSolver::initializeObjective() {
   if (problemType_ == ProblemType::LP) {
     for (const auto& [key, dim] : keyDims_) {
@@ -508,6 +619,7 @@ void ActiveSetSolver::initializeObjective() {
     const auto cost = std::dynamic_pointer_cast<QpCost>(factor);
     qpCostGraph_.push_back(cost->gaussianFactor().clone());
   }
+  qpGradientAtZero_ = qpCostGraph_.gradientAtZero();
   if (params_->qpSubproblemSolver == Params::QpSubproblemSolver::Dense) {
     initializeDenseQpWorkspace();
   }
@@ -520,7 +632,9 @@ void ActiveSetSolver::initializeDenseQpWorkspace() {
 
   // Reuse the same ordering for the Hessian factorization and for all dense
   // vectors. This makes each key's offset stable across active-set iterations.
-  workspace.hessianOrdering = Ordering::Colamd(VariableIndex(qpCostGraph_));
+  workspace.hessianOrdering = params_->ordering
+      ? restrictOrdering(*params_->ordering, qpCostGraph_.keys())
+      : Ordering::Colamd(VariableIndex(qpCostGraph_));
   size_t offset = 0;
   for (Key key : workspace.hessianOrdering) {
     workspace.keyOffsets[key] = offset;
@@ -661,6 +775,9 @@ std::map<Key, ActiveSetSolver::ValueShape> ActiveSetSolver::valueShapes(
 /* ************************************************************************* */
 void ActiveSetSolver::validateInitialValues(const Values& values) const {
   (void)valueShapes(values);
+  for (const auto& [key, _] : keyDims_)
+    if (!DirectVectorOrMatrixValue(values, key).allFinite())
+      throw std::invalid_argument("ActiveSetSolver: initial values must be finite.");
 }
 
 /* ************************************************************************* */
@@ -736,6 +853,68 @@ GaussianFactorGraph ActiveSetSolver::buildWorkingGraph(
     }
   }
   return workingGraph;
+}
+
+/* ************************************************************************* */
+VectorValues ActiveSetSolver::solveSparseSubproblem(
+    const InternalState& state, SparseWorkspace* workspace) const {
+  const GaussianFactorGraph graph =
+      buildWorkingGraph(state.values, state.activeInequalityRows);
+  // A constraint-only variable may enter or leave the working graph. A new
+  // tree then uses the same ordering that the batch path would compute.
+  if (graph.keys() != workspace->primalKeys)
+    workspace->incrementalPrimal.reset();
+  const Ordering& ordering = cachedOrdering(
+      graph, &workspace->primalKeys, &workspace->primalOrdering, params_->ordering);
+  // Preserve square-root costs through every clique, including separators.
+  const bool squareRootQp =
+      problemType_ == ProblemType::QP &&
+      std::all_of(qpCostGraph_.begin(), qpCostGraph_.end(),
+                  [](const GaussianFactor::shared_ptr& factor) {
+                    return dynamic_cast<const JacobianFactor*>(factor.get());
+                  });
+  GaussianFactorGraph::Eliminate eliminate = EliminatePreferCholesky;
+  if (squareRootQp) eliminate = EliminateQR;
+  if (problemType_ == ProblemType::QP && params_->regularization == 0.0 &&
+      params_->useIncrementalSparseQp)
+    return solveIncrementalSparseQp(graph, state.activeInequalityRows, eliminate,
+                                    workspace);
+  return graph.optimize(ordering, eliminate);
+}
+
+/* ************************************************************************* */
+VectorValues ActiveSetSolver::solveIncrementalSparseQp(
+    const GaussianFactorGraph& graph, const std::vector<bool>& activeRows,
+    const GaussianFactorGraph::Eliminate& eliminate,
+    SparseWorkspace* workspace) const {
+  auto& rowFactors = workspace->inequalityFactors;
+  if (!workspace->incrementalPrimal) {
+    workspace->incrementalPrimal =
+        std::make_unique<GaussianISAM2>(workspace->primalOrdering, eliminate);
+    const FactorIndices indices = workspace->incrementalPrimal->update(graph);
+    rowFactors.assign(activeRows.size(), std::nullopt);
+    size_t position = qpCostGraph_.size() + constraints_.equalities.size();
+    for (size_t row = 0; row < activeRows.size(); ++row)
+      if (activeRows[row]) rowFactors[row] = indices.at(position++);
+  } else {
+    GaussianFactorGraph added;
+    FactorIndices removed;
+    std::vector<size_t> addedRows;
+    for (size_t row = 0; row < activeRows.size(); ++row) {
+      if (activeRows[row] && !rowFactors[row]) {
+        added.push_back(constraints_.inequalities[row].factor);
+        addedRows.push_back(row);
+      } else if (!activeRows[row] && rowFactors[row]) {
+        removed.push_back(*rowFactors[row]);
+        rowFactors[row].reset();
+      }
+    }
+    const FactorIndices indices =
+        workspace->incrementalPrimal->update(added, removed);
+    for (size_t index = 0; index < addedRows.size(); ++index)
+      rowFactors[addedRows[index]] = indices.at(index);
+  }
+  return workspace->incrementalPrimal->optimize();
 }
 
 /* ************************************************************************* */
@@ -925,6 +1104,7 @@ Vector ActiveSetSolver::objectiveGradient(Key key,
 /* ************************************************************************* */
 ActiveSetSolver::InternalState ActiveSetSolver::initialState(
     const Values& values, const State* warmStart) const {
+  // Preserve caller values; a working-set warm start overrides cold selection.
   InternalState state;
   state.values = valuesToVectorValues(values);
   state.activeInequalityRows.assign(constraints_.inequalities.size(), false);
@@ -938,24 +1118,170 @@ ActiveSetSolver::InternalState ActiveSetSolver::initialState(
     }
   }
 
-  if (warmStart && warmStart->activeInequalityRows.size() ==
-                       constraints_.inequalities.size()) {
+  if (warmStart) {
+    if (warmStart->activeInequalityRows.size() != constraints_.inequalities.size())
+      throw std::invalid_argument("ActiveSetSolver: warm-start row count does not match the problem.");
     state.activeInequalityRows = warmStart->activeInequalityRows;
     return state;
   }
 
-  for (size_t row = 0; row < constraints_.inequalities.size(); ++row) {
-    const double violation =
-        RowResidual(*constraints_.inequalities[row].factor, state.values);
-    state.activeInequalityRows[row] =
-        std::abs(violation) <= params_->activeTolerance;
-  }
+  initializeTightRows(&state);
   return state;
 }
 
 /* ************************************************************************* */
+void ActiveSetSolver::initializeTightRows(InternalState* state) const {
+  // Include every tight row, including coincident blockers at a new point.
+  for (size_t row = 0; row < constraints_.inequalities.size(); ++row) {
+    const double violation =
+        RowResidual(*constraints_.inequalities[row].factor, state->values);
+    state->activeInequalityRows[row] =
+        std::abs(violation) <= params_->activeTolerance;
+  }
+}
+
+/* ************************************************************************* */
+void ActiveSetSolver::initializeQp(InternalState* state,
+                                   SparseWorkspace* workspace) const {
+  // Both public QP entry points share this pipeline without recursive solves.
+  if (problemType_ != ProblemType::QP ||
+      params_->qpInitialization == Params::QpInitialization::TightConstraints)
+    return;
+  if (params_->qpInitialization ==
+      Params::QpInitialization::FeasibleStepThenProjectedGradient)
+    initializeFeasiblePoint(state, workspace);
+  initializeProjectedGradient(state);
+}
+
+/* ************************************************************************* */
+void ActiveSetSolver::initializeFeasiblePoint(
+    InternalState* state, SparseWorkspace* workspace) const {
+  // Truncation preserves affine equalities only from an already feasible point.
+  if (!primalFeasible(constraints_.equalities, constraints_.inequalities,
+                      state->values, params_->feasibilityTolerance))
+    throw std::invalid_argument(
+        "ActiveSetSolver: two-stage initialization needs a feasible point.");
+  if (state->iterations >= params_->maxIterations)
+    throw IterationLimitError(
+        "ActiveSetSolver: initialization iteration limit reached.");
+  const VectorValues initial = state->values;
+  takeFeasibleStep(state, workspace);
+  const double decrease = quadraticDecrease(initial, state->values);
+  if (!std::isfinite(decrease) ||
+      !std::isfinite(qpCostGraph_.error(state->values)))
+    throw std::runtime_error(
+        "ActiveSetSolver: non-finite initialization objective.");
+  // Accept only useful original-objective descent; keep the attempted count.
+  if (maximumStep(state->values, initial) <= params_->stepTolerance ||
+      decrease <= 0)
+    state->values = initial;
+  initializeTightRows(state);
+}
+
+/* ************************************************************************* */
+void ActiveSetSolver::initializeProjectedGradient(InternalState* state) const {
+  if (std::none_of(state->activeInequalityRows.begin(),
+                   state->activeInequalityRows.end(),
+                   [](bool row) { return row; }))
+    return;
+
+  // The identity projection objective is separable even when the QP is coupled.
+  DSFMap<Key> partition;
+  auto connect = [&](const ConstraintRow& row) {
+    for (Key key : *row.factor) partition.merge(row.factor->front(), key);
+  };
+  for (const auto& row : constraints_.equalities) connect(row);
+  for (size_t row = 0; row < constraints_.inequalities.size(); ++row)
+    if (state->activeInequalityRows[row])
+      connect(constraints_.inequalities[row]);
+
+  struct Component {
+    QpProblem projection;
+    std::vector<size_t> inequalities;
+  };
+  std::map<Key, Component> components;
+  // Normalize homogeneous rows so projection and classification are insensitive
+  // to a constraint's positive scale. A constant row remains in the working
+  // set.
+  auto tangentRow = [](const JacobianFactor& factor) {
+    JacobianFactor tangent(factor);
+    tangent.getb().setZero();
+    const double norm = tangent.getA().stableNorm();
+    if (norm > 0) tangent.getA() /= norm;
+    return tangent;
+  };
+  for (const auto& row : constraints_.equalities) {
+    if (row.factor->empty()) continue;
+    components[partition.find(row.factor->front())].projection.addConstraint(
+        LinearConstraint::Equal(tangentRow(*row.factor)));
+  }
+  for (size_t row = 0; row < constraints_.inequalities.size(); ++row) {
+    const auto& factor = *constraints_.inequalities[row].factor;
+    if (!state->activeInequalityRows[row] || factor.empty()) continue;
+    auto& component = components[partition.find(factor.front())];
+    component.projection.addConstraint(
+        LinearConstraint::LessEqual(tangentRow(factor)));
+    component.inequalities.push_back(row);
+  }
+
+  const VectorValues gradient = qpCostGraph_.gradient(state->values);
+  auto projectionParams = std::make_shared<Params>(*params_);
+  // Auxiliary cone projections must not recursively initialize themselves.
+  projectionParams->qpInitialization =
+      Params::QpInitialization::TightConstraints;
+  projectionParams->qpSubproblemSolver = Params::QpSubproblemSolver::Sparse;
+  projectionParams->regularization = 0;
+  for (const auto& [root, keys] : partition.sets()) {
+    auto& component = components.at(root);
+    if (component.inequalities.empty()) continue;
+    // Cone projection is positively homogeneous: scaling the whole component
+    // gradient preserves its binding rows while bounding numerical magnitudes.
+    double scale = 1;
+    for (Key key : keys)
+      if (gradient.exists(key))
+        scale = std::max(scale, gradient.at(key).lpNorm<Eigen::Infinity>());
+    Values zero;
+    for (Key key : keys) {
+      const size_t dim = keyDims_.at(key);
+      Vector target = Vector::Zero(dim);
+      if (gradient.exists(key)) target = -gradient.at(key) / scale;
+      component.projection.addCost(
+          JacobianFactor(key, Matrix::Identity(dim, dim), target));
+      zero.insert(key, Vector::Zero(dim).eval());
+    }
+    Values direction;
+    if (params_->ordering)
+      projectionParams->ordering = restrictOrdering(
+          *params_->ordering, KeySet(keys.begin(), keys.end()));
+    try {
+      direction = ActiveSetSolver(component.projection, projectionParams)
+                      .optimize(zero);
+    } catch (const IterationLimitError& error) {
+      throw IterationLimitError(
+          std::string("ActiveSetSolver: projected-gradient initialization failed: ") +
+          error.what());
+    } catch (const std::runtime_error& error) {
+      throw std::runtime_error(
+          std::string(
+              "ActiveSetSolver: projected-gradient initialization failed: ") +
+          error.what());
+    }
+    for (size_t row : component.inequalities) {
+      const auto& factor = *constraints_.inequalities[row].factor;
+      const double norm = factor.getA().stableNorm();
+      if (norm == 0) continue;
+      double derivative = 0;
+      for (auto key = factor.begin(); key != factor.end(); ++key)
+        derivative += ((factor.getA(key) / norm) * direction.at<Vector>(*key))(0);
+      if (derivative < -params_->activeTolerance)
+        state->activeInequalityRows[row] = false;
+    }
+  }
+}
+
+/* ************************************************************************* */
 ActiveSetSolver::InternalState ActiveSetSolver::iterate(
-    const InternalState& state) const {
+    const InternalState& state, SparseWorkspace* workspace) const {
   const bool useDenseQp =
       problemType_ == ProblemType::QP &&
       params_->qpSubproblemSolver == Params::QpSubproblemSolver::Dense;
@@ -964,19 +1290,7 @@ ActiveSetSolver::InternalState ActiveSetSolver::iterate(
     std::tie(candidate, subproblemDuals) =
         solveDenseQpSubproblem(state.activeInequalityRows);
   } else {
-    // Keep least-squares QPs in square-root form throughout elimination.
-    // Forming normal equations can erase weak finite directions, including
-    // after an active row leaves the working set.
-    const bool squareRootQp =
-        problemType_ == ProblemType::QP &&
-        std::all_of(qpCostGraph_.begin(), qpCostGraph_.end(),
-                    [](const GaussianFactor::shared_ptr& factor) {
-                      return dynamic_cast<const JacobianFactor*>(factor.get());
-                    });
-    const GaussianFactorGraph workingGraph =
-        buildWorkingGraph(state.values, state.activeInequalityRows);
-    candidate = squareRootQp ? workingGraph.optimize(EliminateQR)
-                            : workingGraph.optimize();
+    candidate = solveSparseSubproblem(state, workspace);
     CompleteMissingKeys(&candidate, state.values, keyDims_);
   }
 
@@ -989,7 +1303,8 @@ ActiveSetSolver::InternalState ActiveSetSolver::iterate(
 
   if (useDenseQp) {
     next.duals = subproblemDuals;
-  } else if (!recoverSparseMultipliers(state, candidate, &next.duals)) {
+  } else if (!recoverSparseMultipliers(state, candidate, workspace,
+                                       &next.duals)) {
     next.values = candidate;
     return next;
   }
@@ -1032,11 +1347,16 @@ bool ActiveSetSolver::shouldInspectOptimality(const InternalState& state,
 /* ************************************************************************* */
 bool ActiveSetSolver::recoverSparseMultipliers(const InternalState& state,
                                                const VectorValues& candidate,
+                                               SparseWorkspace* workspace,
                                                VectorValues* duals) const {
   // The original gradient is the only one that can certify a solution.
+  const GaussianFactorGraph dualGraph =
+      buildDualGraph(constraints_, state.activeInequalityRows, candidate);
+  const Ordering& ordering = cachedOrdering(
+      dualGraph, &workspace->dualKeys, &workspace->dualOrdering);
   const DualSolveResult original = SolveSparseDualGraph(
-      buildDualGraph(constraints_, state.activeInequalityRows, candidate),
-      params_->multiplierTolerance, problemType_ == ProblemType::QP);
+      dualGraph, ordering, params_->multiplierTolerance,
+      problemType_ == ProblemType::QP);
   if (original.consistent()) {
     *duals = original.multipliers;
     return true;
@@ -1046,7 +1366,7 @@ bool ActiveSetSolver::recoverSparseMultipliers(const InternalState& state,
     const DualSolveResult proximal = SolveSparseDualGraph(
         buildDualGraph(constraints_, state.activeInequalityRows, candidate,
                        &state.values),
-        params_->multiplierTolerance);
+        ordering, params_->multiplierTolerance);
     if (proximal.consistent()) {
       // Only the proximal subproblem is stationary. The next iteration must
       // recenter at candidate; its multipliers cannot certify the original QP.
@@ -1077,17 +1397,25 @@ bool ActiveSetSolver::originalSparseKktSatisfied(
                       values, params_->feasibilityTolerance))
     return false;
   VectorValues stationarity;
-  double gap = 0.0;
+  double gap = 0.0, quadratic = 0.0, linear = 0.0;
+  double dualRhs = 0.0, dualRhsMagnitude = 0.0;
   for (const auto& [key, _] : keyDims_) {
     const Vector gradient = objectiveGradient(key, values);
     stationarity.insert(key, gradient);
     gap += values.at(key).dot(gradient);
+    const double linearTerm = qpGradientAtZero_.exists(key)
+        ? values.at(key).dot(qpGradientAtZero_.at(key)) : 0.0;
+    linear += linearTerm;
+    quadratic += values.at(key).dot(gradient) - linearTerm;
   }
 
   auto subtractRow = [&](const ConstraintRow& row) {
     if (!duals.exists(row.multiplierKey)) return;
     const double multiplier = duals.at(row.multiplierKey)(0);
-    gap -= row.factor->getb()(0) * multiplier;
+    const double rhsTerm = row.factor->getb()(0) * multiplier;
+    gap -= rhsTerm;
+    dualRhs += rhsTerm;
+    dualRhsMagnitude += std::abs(rhsTerm);
     for (auto key = row.factor->begin(); key != row.factor->end(); ++key)
       stationarity.at(*key) -=
           row.factor->getA(key).transpose() * Vector::Constant(1, multiplier);
@@ -1100,7 +1428,8 @@ bool ActiveSetSolver::originalSparseKktSatisfied(
     if (!residual.allFinite() ||
         residual.lpNorm<Eigen::Infinity>() > params_->multiplierTolerance)
       return false;
-  return std::isfinite(gap) && std::abs(gap) <= params_->multiplierTolerance;
+  return scaledGapSatisfied(gap, quadratic, linear, dualRhs, dualRhsMagnitude,
+                             params_->multiplierTolerance);
 }
 
 /* ************************************************************************* */
@@ -1196,15 +1525,137 @@ std::pair<Values, ActiveSetSolver::State> ActiveSetSolver::optimizeWithState()
 Values ActiveSetSolver::optimize() const { return optimizeWithState().first; }
 
 /* ************************************************************************* */
+ActiveSetFeasibleStepResult ActiveSetSolver::computeFeasibleStep(
+    const Values& initialValues) const {
+  if (problemType_ != ProblemType::QP)
+    throw std::invalid_argument("ActiveSetSolver: feasible steps require a QP.");
+  validateInitialValues(initialValues);
+  const VectorValues initial = valuesToVectorValues(initialValues);
+  if (!primalFeasible(constraints_.equalities, constraints_.inequalities, initial,
+                      params_->feasibilityTolerance))
+    throw std::invalid_argument("ActiveSetSolver: feasible step needs a feasible point.");
+  ActiveSetFeasibleStepResult result;
+  result.values = initialValues;
+  result.objective = result.initialObjective = qpCostGraph_.error(initial);
+  result.constraintViolation = constraintViolation(
+      constraints_.equalities, constraints_.inequalities, initial);
+  InternalState state;
+  SparseWorkspace workspace;
+  try {
+    if (!std::isfinite(result.initialObjective))
+      throw std::runtime_error("ActiveSetSolver: non-finite initial objective.");
+    state = initialState(initialValues, nullptr);
+    initializeQp(&state, &workspace);
+    result.activeInequalityRows = state.activeInequalityRows;
+    // A successful preliminary step already satisfies this API's contract.
+    if (!inspectFeasibleStep(state, initialValues, &result))
+      searchFeasibleStep(&state, initialValues, &workspace, &result);
+  } catch (const IterationLimitError& error) {
+    result.status = ActiveSetFeasibleStepResult::Status::IterationLimit;
+    result.message = error.what();
+  } catch (const std::exception& error) {
+    result.status = ActiveSetFeasibleStepResult::Status::NumericalFailure;
+    result.message = error.what();
+  }
+  result.iterations = state.iterations;
+  return result;
+}
+
+/* ************************************************************************* */
+void ActiveSetSolver::searchFeasibleStep(
+    InternalState* state, const Values& prototype, SparseWorkspace* workspace,
+    ActiveSetFeasibleStepResult* result) const {
+  // Retry zero-length blockers within the same budget and elimination cache.
+  while (state->iterations < params_->maxIterations) {
+    const auto previousRows = state->activeInequalityRows;
+    takeFeasibleStep(state, workspace);
+    result->activeInequalityRows = state->activeInequalityRows;
+    if (inspectFeasibleStep(*state, prototype, result)) return;
+    if (previousRows == state->activeInequalityRows) {
+      result->message = "No useful displacement on the selected working face.";
+      return;
+    }
+  }
+  result->status = ActiveSetFeasibleStepResult::Status::IterationLimit;
+  result->message = "ActiveSetSolver: feasible-step iteration limit reached.";
+}
+
+/* ************************************************************************* */
+void ActiveSetSolver::takeFeasibleStep(InternalState* state,
+                                       SparseWorkspace* workspace) const {
+  // Count attempted work before elimination so failure reports remain honest.
+  ++state->iterations;
+  VectorValues candidate =
+      params_->qpSubproblemSolver == Params::QpSubproblemSolver::Dense
+          ? solveDenseQpSubproblem(state->activeInequalityRows).first
+          : solveSparseSubproblem(*state, workspace);
+  CompleteMissingKeys(&candidate, state->values, keyDims_);
+  (void)maximumStep(candidate, candidate);
+  InternalState next = *state;
+  moveTowardCandidate(*state, candidate, &next);
+  if (!primalFeasible(constraints_.equalities, constraints_.inequalities,
+                      next.values, params_->feasibilityTolerance))
+    throw std::runtime_error(
+        "ActiveSetSolver: feasible step failed constraint checks.");
+  *state = std::move(next);
+}
+
+/* ************************************************************************* */
+bool ActiveSetSolver::inspectFeasibleStep(
+    const InternalState& next,
+    const Values& prototype, ActiveSetFeasibleStepResult* result) const {
+  if (!primalFeasible(constraints_.equalities, constraints_.inequalities,
+                      next.values, params_->feasibilityTolerance))
+    throw std::runtime_error("ActiveSetSolver: feasible step failed constraint checks.");
+  const VectorValues initial = valuesToVectorValues(prototype);
+  if (maximumStep(next.values, initial) <= params_->stepTolerance)
+    return false;
+  const double objective = qpCostGraph_.error(next.values);
+  if (!std::isfinite(objective) || !std::isfinite(result->initialObjective))
+    throw std::runtime_error("ActiveSetSolver: non-finite feasible-step objective.");
+  const double decrease = quadraticDecrease(initial, next.values);
+  if (!std::isfinite(decrease))
+    throw std::runtime_error("ActiveSetSolver: non-finite quadratic decrease.");
+  if (decrease > 0) {
+    result->values = vectorValuesToValues(next.values, prototype);
+    result->objective = objective;
+    result->objectiveDecrease = decrease;
+    result->constraintViolation = constraintViolation(
+        constraints_.equalities, constraints_.inequalities, next.values);
+    result->status = ActiveSetFeasibleStepResult::Status::FeasibleProgress;
+  } else {
+    result->message = "The working-face step did not decrease the original objective.";
+  }
+  return true;
+}
+
+/* ************************************************************************* */
+double ActiveSetSolver::quadraticDecrease(const VectorValues& initial,
+                                         const VectorValues& candidate) const {
+  const VectorValues firstGradient = qpCostGraph_.gradient(initial);
+  const VectorValues lastGradient = qpCostGraph_.gradient(candidate);
+  long double change = 0;
+  for (const auto& [key, gradient] : firstGradient) {
+    const Vector step = candidate.at(key) - initial.at(key);
+    change += 0.5L * step.cast<long double>().dot(
+        gradient.cast<long double>() + lastGradient.at(key).cast<long double>());
+  }
+  return -static_cast<double>(change);
+}
+
+/* ************************************************************************* */
 std::pair<Values, ActiveSetSolver::State> ActiveSetSolver::optimizeWithState(
     const Values& initialValues, const State* warmStart) const {
   validateInitialValues(initialValues);
   InternalState state = initialState(initialValues, warmStart);
+  SparseWorkspace workspace;
+  // Explicit row masks take precedence over every cold-initialization mode.
+  if (!warmStart) initializeQp(&state, &workspace);
   while (!state.converged) {
     if (state.iterations >= params_->maxIterations) {
-      throw std::runtime_error("ActiveSetSolver: failed to converge.");
+      throw IterationLimitError("ActiveSetSolver: failed to converge.");
     }
-    state = iterate(state);
+    state = iterate(state, &workspace);
   }
   State publicState = buildPublicState(state, initialValues);
   return {publicState.values, publicState};
@@ -1242,7 +1693,8 @@ bool ActiveSetSolver::tryEqualityProjection(const Values& zeroValues,
     graph.push_back(row.factor);
 
   try {
-    const VectorValues candidate = graph.optimize();
+    const VectorValues candidate = params_->ordering
+        ? graph.optimize(*params_->ordering) : graph.optimize();
     for (const auto& [key, _] : keyDims_)
       if (!candidate.exists(key) || !candidate.at(key).allFinite())
         return false;
@@ -1266,8 +1718,20 @@ Values ActiveSetSolver::solvePhaseOne(const Values& zeroValues) const {
                            slackKey, &initialSlack);
   Values initial = zeroValues;
   initial.insert(slackKey, Vector::Constant(1, initialSlack).eval());
+  auto phaseParams = std::make_shared<Params>(*params_);
+  // Phase one is an LP; the outer QP alone owns its initialization strategy.
+  phaseParams->qpInitialization = Params::QpInitialization::TightConstraints;
+  if (params_->ordering) {
+    KeySet phaseKeys;
+    for (const auto& row : constraints_.equalities)
+      phaseKeys.insert(row.factor->begin(), row.factor->end());
+    for (const auto& row : constraints_.inequalities)
+      phaseKeys.insert(row.factor->begin(), row.factor->end());
+    phaseParams->ordering = restrictOrdering(*params_->ordering, phaseKeys);
+    phaseParams->ordering->push_back(slackKey);
+  }
   const Values result =
-      ActiveSetSolver(phaseProblem, params_).optimize(initial);
+      ActiveSetSolver(phaseProblem, phaseParams).optimize(initial);
   if (result.at<Vector>(slackKey)(0) > params_->phaseOneFeasibilityTolerance)
     throw std::runtime_error(
         "ActiveSetSolver: could not find a feasible point.");
