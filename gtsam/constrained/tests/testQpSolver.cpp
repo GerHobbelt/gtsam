@@ -138,8 +138,8 @@ TEST(ActiveSetSolver, DenseEqualityConstrained) {
   CHECK_EQUAL(1, state.equalityMultipliers.front().size());
 }
 
-// Verifies dense QP mode applies the configured Hessian regularization.
-TEST(ActiveSetSolver, DenseRegularizationAffectsSolution) {
+// A positive proximal weight must not change the original QP optimum.
+TEST(ActiveSetSolver, DenseRegularizationIsRecentered) {
   auto params = DenseQpParams();
   params->regularization = 1.0;
   QpProblem problem;
@@ -149,11 +149,11 @@ TEST(ActiveSetSolver, DenseRegularizationAffectsSolution) {
   initial.insert(x1, Vector1D(0.0));
   const Values result = ActiveSetSolver(problem, params).optimize(initial);
 
-  EXPECT_DOUBLES_EQUAL(1.0, result.at<Vector>(x1)(0), 1e-7);
+  EXPECT_DOUBLES_EQUAL(2.0, result.at<Vector>(x1)(0), 1e-7);
 }
 
-// Verifies dependent active constraints fail deterministically in dense mode.
-TEST(ActiveSetSolver, DenseDependentEqualityConstraintsThrow) {
+// Redundant equalities remain enforced without requiring unique multipliers.
+TEST(ActiveSetSolver, DenseDependentEqualityConstraints) {
   QpProblem problem;
   problem.addCost(HessianFactor(x1, Matrix1(1.0), Vector1D(0.0), 0.0));
   const JacobianFactor equality(x1, Matrix1(1.0), Vector1D(1.0));
@@ -162,8 +162,10 @@ TEST(ActiveSetSolver, DenseDependentEqualityConstraintsThrow) {
 
   Values initial;
   initial.insert(x1, Vector1D(1.0));
-  CHECK_EXCEPTION(ActiveSetSolver(problem, DenseQpParams()).optimize(initial),
-                  std::runtime_error);
+  const auto result =
+      ActiveSetSolver(problem, DenseQpParams()).optimizeWithState(initial);
+  CHECK(result.second.converged);
+  EXPECT_DOUBLES_EQUAL(1, result.first.at<Vector>(x1)(0), 1e-10);
 }
 
 // Verifies the Matlab QP example from the old solver tests.
@@ -953,6 +955,98 @@ TEST(ActiveSetSolver, IncrementalOpposingAndDuplicateBounds) {
   }
 }
 
+
+// Proximal centers move repeatedly while affine bounds activate and release.
+TEST(ActiveSetSolver, IncrementalProximalMatchesBatch) {
+  for (double regularization : {0.0, 1e-9, 0.25}) {
+    for (bool jacobian : {false, true}) {
+      QpProblem problem;
+      const JacobianFactor cost(0, Matrix::Identity(2, 2), Vector2{2.0, -1.0});
+      if (jacobian) problem.addCost(cost);
+      else problem.addCost(HessianFactor(cost));
+      problem.addConstraint(LinearConstraint::Equal(
+          JacobianFactor(0, Matrix{{1.0, 1.0}}, Vector1{1.0})));
+      problem.addConstraint(LinearConstraint::GreaterEqual(
+          JacobianFactor(0, Matrix{{1.0, 0.0}}, Vector1{0.0})));
+      problem.addConstraint(LinearConstraint::LessEqual(
+          JacobianFactor(0, Matrix{{1.0, 0.0}}, Vector1{1.25})));
+      Values initial, batch;
+      initial.insert(0, Vector(Vector2{0.0, 1.0}));
+      for (bool incremental : {false, true}) {
+        auto params = sparse_proximal_qp::Parameters(regularization);
+        params->useIncrementalSparseQp = incremental;
+        const auto result = ActiveSetSolver(problem, params).optimizeWithState(initial);
+        CHECK(result.second.converged);
+        CHECK(assert_equal(Vector2{1.25, -0.25}, result.first.at<Vector>(0), 1e-8));
+        if (incremental) {
+          CHECK(assert_equal(batch, result.first, 1e-8));
+        } else {
+          batch = result.first;
+        }
+      }
+    }
+  }
+}
+
+// Positive regularization preserves dependent/opposing working-row robustness.
+TEST(ActiveSetSolver, IncrementalProximalDependentRows) {
+  for (double regularization : {1e-9, 0.5}) {
+    QpProblem problem;
+    problem.addCost(JacobianFactor(0, Matrix22::Identity(), Vector2{2.0, 3.0}));
+    const JacobianFactor fixed(0, Matrix{{1.0, 0.0}}, Vector1{1.0});
+    problem.addConstraint(LinearConstraint::LessEqual(fixed));
+    problem.addConstraint(LinearConstraint::GreaterEqual(fixed));
+    problem.addConstraint(LinearConstraint::LessEqual(fixed));
+    Values initial, batch;
+    initial.insert(0, Vector(Vector2{1.0, 0.0}));
+    for (bool incremental : {false, true}) {
+      auto params = sparse_proximal_qp::Parameters(regularization);
+      params->useIncrementalSparseQp = incremental;
+      const auto result = ActiveSetSolver(problem, params).optimizeWithState(initial);
+      CHECK(result.second.converged);
+      CHECK(assert_equal(Vector2{1.0, 3.0}, result.first.at<Vector>(0), 1e-8));
+      if (incremental) {
+        CHECK(assert_equal(batch, result.first, 1e-8));
+      } else {
+        batch = result.first;
+      }
+    }
+  }
+}
+
+
+// Weak finite information survives both proximal-center and working-row changes.
+TEST(ActiveSetSolver, IncrementalProximalWeakWeightedDirection) {
+  for (double regularization : {0.0, 1e-9}) {
+    QpProblem problem;
+    problem.addCost(JacobianFactor(
+        0, Matrix{{1e-10, 0.0}, {0.0, 1e-15}}, Vector2{1e-10, 2e-15},
+        noiseModel::Isotropic::Sigma(2, 1e-10)));
+    problem.addConstraint(LinearConstraint::Equal(
+        JacobianFactor(0, Matrix{{1.0, 0.0}}, Vector1{0.25})));
+    problem.addConstraint(LinearConstraint::GreaterEqual(
+        JacobianFactor(0, Matrix{{0.0, 1.0}}, Vector1{0.0})));
+    problem.addConstraint(LinearConstraint::LessEqual(
+        JacobianFactor(0, Matrix{{0.0, 1.0}}, Vector1{1.5})));
+    Values initial, batch;
+    initial.insert(0, Vector(Vector2{0.25, 0.0}));
+    for (bool incremental : {false, true}) {
+      auto params = sparse_proximal_qp::Parameters(regularization);
+      params->multiplierTolerance = 1e-13;
+      params->stepTolerance = 1e-12;
+      params->useIncrementalSparseQp = incremental;
+      const auto result = ActiveSetSolver(problem, params).optimizeWithState(initial);
+      CHECK(result.second.converged);
+      CHECK(assert_equal(Vector2{0.25, 1.5}, result.first.at<Vector>(0), 1e-8));
+      if (incremental) {
+        CHECK(assert_equal(batch, result.first, 1e-8));
+      } else {
+        batch = result.first;
+      }
+    }
+  }
+}
+
 }  // namespace incremental_sparse_qp
 /* ************************************************************************* */
 
@@ -1140,8 +1234,7 @@ TEST(ActiveSetSolver, FeasibleThenProjectedGradientQpsFixtures) {
   }
 }
 
-// Dense HS52 can miss exact equalities at default regularization. The new
-// initializer must reject that candidate rather than weaken its certificate.
+// Both dense initialization modes must certify HS52's original equalities.
 TEST(ActiveSetSolver, FeasibleInitializationChecksDenseCandidate) {
   const auto problem = qps_file_examples::ParseQpsProblem("HS52.QPS");
   auto params = Parameters(false);
@@ -1150,18 +1243,10 @@ TEST(ActiveSetSolver, FeasibleInitializationChecksDenseCandidate) {
   const auto baseline = ActiveSetSolver(problem, params).optimize();
   params->qpInitialization = ActiveSetSolverParams::QpInitialization::
       FeasibleStepThenProjectedGradient;
-  try {
-    const auto result = ActiveSetSolver(problem, params).optimize();
-    CHECK(problem.eConstraints()
-              .violationVector(result, false)
-              .lpNorm<Eigen::Infinity>() <= params->feasibilityTolerance);
-  } catch (const std::runtime_error& error) {
-    CHECK(std::string(error.what()) ==
-          "ActiveSetSolver: feasible step failed constraint checks.");
-    CHECK(problem.eConstraints()
-              .violationVector(baseline, false)
-              .lpNorm<Eigen::Infinity>() > params->feasibilityTolerance);
-  }
+  const auto result = ActiveSetSolver(problem, params).optimize();
+  CHECK(problem.eConstraints().violationVector(result, false)
+            .lpNorm<Eigen::Infinity>() <= params->feasibilityTolerance);
+  CHECK(assert_equal(baseline, result, 1e-5));
 }
 
 }  // namespace projected_gradient_initialization
