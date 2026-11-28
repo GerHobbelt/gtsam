@@ -59,80 +59,52 @@ StageKeyMap buildStageKeyMap(const KeyVector& stateKeys,
   return keyMap;
 }
 
-StageLinearizedCosts linearizeStageCosts(const NonlinearFactorGraph& cost,
-                                         const Values& values,
-                                         const KeyVector& stateKeys,
-                                         const KeyVector& controlKeys,
-                                         const StageKeyMap& keyMap,
-                                         Eigen::Index stateDim) {
-  const size_t h = controlKeys.size();
-  StageLinearizedCosts out{
-      std::vector<GaussianFactorGraph>(h),
-      HessianFactor(stateKeys[h], Matrix::Zero(stateDim, stateDim),
-                    Vector::Zero(stateDim), 0.0)};
-
-  const auto linearCost = cost.linearize(values);
-  for (const auto& factor : *linearCost) {
-    if (!factor || factor->empty()) continue;
-    const auto& keys = factor->keys();
-    if (keys.size() == 1) {
-      const auto it = keyMap.find(keys[0]);
-      if (it == keyMap.end())
-        throw std::invalid_argument(
-            "NonlinearFactorGraph contains a key outside state/control keys.");
-      const auto [stage, isControl] = it->second;
-      if (!isControl && stage == h)
-        factor->updateHessian(out.terminalFactor.keys(),
-                              &out.terminalFactor.info());
-      else
-        out.stageFactors[stage].push_back(factor);
-    } else if (keys.size() == 2) {
-      const auto it0 = keyMap.find(keys[0]);
-      const auto it1 = keyMap.find(keys[1]);
-      if (it0 == keyMap.end() || it1 == keyMap.end() ||
-          it0->second.first != it1->second.first ||
-          it0->second.second == it1->second.second)
-        throw std::invalid_argument(
-            "Chain trajectory optimizer requires unary stage/terminal factors "
-            "or binary (X(k), U(k)) factors.");
-      out.stageFactors[it0->second.first].push_back(factor);
-    } else {
-      throw std::invalid_argument(
-          "Chain trajectory optimizer supports unary stage/terminal factors "
-          "and binary (X(k), U(k)) factors.");
-    }
+/// Add the successor's quadratic cost in the stage ordering [control, state].
+static void accumulateSuccessorCost(
+    HessianFactor& stage, const Matrix& A, const Matrix& B,
+    const HessianFactor& valueToGo, const Matrix* dynamicsCurvature) {
+  // Substitute the linearized transition into the separator factor on X(k+1).
+  Matrix F(A.rows(), B.cols() + A.cols());
+  F << B, A;
+  const Matrix projected = valueToGo.informationView() * F;
+  stage.info().updateDiagonalBlockAt(0, (F.transpose() * projected).eval());
+  stage.linearTerm().noalias() += F.transpose() * valueToGo.linearTerm();
+  stage.constantTerm() += valueToGo.constantTerm();
+  if (dynamicsCurvature) {
+    // Dynamics derivatives use [x, u]. The stage eliminates u first.
+    const auto n = A.cols(), m = B.cols();
+    stage.info().updateDiagonalBlock(
+        0, dynamicsCurvature->bottomRightCorner(m, m));
+    stage.info().updateOffDiagonalBlock(
+        0, 1, dynamicsCurvature->bottomLeftCorner(m, n));
+    stage.info().updateDiagonalBlock(1, dynamicsCurvature->topLeftCorner(n, n));
   }
-  return out;
 }
 
-HessianFactor pullBackDynamics(Key stateKey, Key controlKey, const Matrix& A,
-                               const Matrix& B,
-                               const HessianFactor& nextValueToGo) {
-  const Matrix Vxx = nextValueToGo.information();
-  const Vector vx = nextValueToGo.linearTerm();
-  const Matrix VxxA = Vxx * A;
-  const Matrix VxxB = Vxx * B;
-  return HessianFactor(controlKey, stateKey, B.transpose() * VxxB,
-                       B.transpose() * VxxA, B.transpose() * vx,
-                       A.transpose() * VxxA, A.transpose() * vx,
-                       nextValueToGo.constantTerm());
-}
+GaussianConditional::shared_ptr eliminateControlStage(
+    const Matrix& A, const Matrix& B, HessianFactor& stage, double damping,
+    const HessianFactor& valueToGo, const Matrix* dynamicsCurvature) {
+  accumulateSuccessorCost(stage, A, B, valueToGo, dynamicsCurvature);
+  if (damping > 0.0)
+    stage.info().addToDiagonalBlock(0, Vector::Constant(B.cols(), damping));
 
-std::pair<GaussianConditional::shared_ptr, HessianFactor>
-eliminateControlFactor(HessianFactor stageFactor, Key controlKey) {
   try {
-    auto conditional = stageFactor.eliminateCholesky(Ordering{controlKey});
-    return {std::move(conditional), std::move(stageFactor)};
+    return stage.eliminateCholesky(Ordering{stage.front()});
   } catch (const IndeterminateSystemException&) {
-    return {nullptr, HessianFactor()};
+    return nullptr;
   }
 }
 
-void extractControlLaw(const GaussianConditional& conditional,
-                       Eigen::Ref<Vector> feedforward, Matrix& gain) {
-  const auto R = conditional.R().triangularView<Eigen::Upper>();
-  feedforward = R.solve(conditional.d());
-  gain = -R.solve(conditional.S());
+TrackingControlLaw solveConditionals(const GaussianBayesNet& policy) {
+  const auto horizon = policy.size();
+  const auto controlDim = policy.front()->R().rows();
+  TrackingControlLaw law{Matrix(controlDim, horizon),
+                         std::vector<Matrix>(horizon)};
+  for (size_t k = 0; k < horizon; ++k) {
+    policy[k]->affineMean(law.feedforward.col(static_cast<Eigen::Index>(k)),
+                          law.gains[k]);
+  }
+  return law;
 }
 
 }  // namespace internal

@@ -9,11 +9,9 @@
 #include <gtsam/base/Matrix.h>
 #include <gtsam/linear/GaussianBayesNet.h>
 #include <gtsam/linear/GaussianConditional.h>
-#include <gtsam/linear/GaussianFactorGraph.h>
 #include <gtsam/linear/HessianFactor.h>
-#include <gtsam/nonlinear/NonlinearFactorGraph.h>
-#include <gtsam/nonlinear/Values.h>
 
+#include <array>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -36,8 +34,8 @@ namespace internal {
 
 using StageKeyMap = std::unordered_map<Key, std::pair<size_t, bool>>;
 
-struct TrackingSweep {
-  GaussianBayesNet policy;
+/// Affine controls du = feedforward + gain * dx, indexed in forward time.
+struct TrackingControlLaw {
   Matrix feedforward;
   std::vector<Matrix> gains;
 };
@@ -45,7 +43,7 @@ struct TrackingSweep {
 /// Linearized stage/terminal cost factors partitioned by horizon step from a
 /// NonlinearFactorGraph, keeping native GTSAM GaussianFactors.
 struct StageLinearizedCosts {
-  std::vector<GaussianFactorGraph> stageFactors;
+  std::vector<HessianFactor> stageFactors;
   HessianFactor terminalFactor;
 };
 
@@ -63,32 +61,59 @@ GTSAM_EXPORT void validateControlLimits(Eigen::Index controlDim,
 GTSAM_EXPORT StageKeyMap buildStageKeyMap(const KeyVector& stateKeys,
                                           const KeyVector& controlKeys);
 
-/// Linearize a NonlinearFactorGraph at values and partition its stage/terminal
-/// GaussianFactors by time step.
-GTSAM_EXPORT StageLinearizedCosts
-linearizeStageCosts(const NonlinearFactorGraph& cost, const Values& values,
-                    const KeyVector& stateKeys, const KeyVector& controlKeys,
-                    const StageKeyMap& keyMap, Eigen::Index stateDim);
+/** Eliminate one deterministic transition and its control in a single stage.
+ * Pull the incoming separator on X(k+1) through dx' = A dx + B du, add the
+ * local costs and optional dynamics curvature (in state, control order), then
+ * eliminate U(k). Return P(du | dx) and leave the separator on X(k) in the
+ * stage factor.
+ * A null conditional signals an indefinite control block.
+ */
+GTSAM_EXPORT GaussianConditional::shared_ptr eliminateControlStage(
+    const Matrix& A, const Matrix& B, HessianFactor& stage, double damping,
+    const HessianFactor& valueToGo,
+    const Matrix* dynamicsCurvature = nullptr);
 
-/// Pull a unary cost-to-go HessianFactor on X(k+1) back through linear
-/// dynamics dx_{k+1} = A dx_k + B du_k into a binary HessianFactor on
-/// (controlKey, stateKey).
-GTSAM_EXPORT HessianFactor pullBackDynamics(Key stateKey, Key controlKey,
-                                            const Matrix& A, const Matrix& B,
-                                            const HessianFactor& nextValueToGo);
+/** Eliminate controls from the last stage to the first. Each conditional
+ * depends on its stage state; the remaining factor becomes the preceding
+ * stage's cost-to-go. An empty policy signals an indefinite control block.
+ */
+template <class EliminateStage>
+GaussianBayesNet eliminateTrackingChain(const StageLinearizedCosts& costs,
+                                        const EliminateStage& eliminateStage) {
+  GaussianBayesNet policy;
+  policy.resize(costs.stageFactors.size());
+  // Cholesky leaves the separator in its input factor. Alternating two
+  // stage factors lets the next elimination read it directly.
+  std::array<HessianFactor, 2> work;
+  const HessianFactor* valueToGo = &costs.terminalFactor;
+  for (size_t k = policy.size(); k-- > 0;) {
+    auto& stage = work[k % 2];
+    stage = costs.stageFactors[k];
+    policy[k] = eliminateStage(k, stage, *valueToGo);
+    if (!policy[k]) return {};
+    valueToGo = &stage;
+  }
+  return policy;
+}
 
-/// Eliminate controlKey from a binary HessianFactor on (controlKey, stateKey)
-/// via HessianFactor::eliminateCholesky, returning the conditional
-/// P(du_k | dx_k) (or nullptr if indefinite) and the remaining
-/// Schur-complement HessianFactor on stateKey.
-GTSAM_EXPORT std::pair<GaussianConditional::shared_ptr, HessianFactor>
-eliminateControlFactor(HessianFactor stageFactor, Key controlKey);
+/// Retry a failed sequential elimination with increasing control damping.
+template <class Eliminate, class IncreaseDamping>
+GaussianBayesNet eliminateWithDamping(double& damping, double limit,
+                                      const Eliminate& eliminate,
+                                      const IncreaseDamping& increaseDamping) {
+  auto policy = eliminate(damping);
+  while (policy.empty() && damping < limit) {
+    damping = increaseDamping(damping);
+    policy = eliminate(damping);
+  }
+  return policy;
+}
 
-/// Extract feedforward step and feedback gain from a GaussianConditional
-/// P(du_k | dx_k) using an upper-triangular solve on R.
-GTSAM_EXPORT void extractControlLaw(const GaussianConditional& conditional,
-                                    Eigen::Ref<Vector> feedforward,
-                                    Matrix& gain);
+/** Solve each conditional R du = d - S dx for its affine control law. The
+ * forward rollout substitutes successive state deviations into these laws.
+ */
+GTSAM_EXPORT TrackingControlLaw
+solveConditionals(const GaussianBayesNet& policy);
 
 }  // namespace internal
 }  // namespace gtsam
