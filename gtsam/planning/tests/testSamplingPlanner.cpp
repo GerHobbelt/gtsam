@@ -189,7 +189,7 @@ TEST(SamplingPlanner, FactoredGaussianMPPI) {
   for (size_t n = 0; n < 2; ++n) {
     const auto batch = reference.sample(expected, initial, 0.25);
     Vector errors(8);
-    for (size_t j = 0; j < 8; ++j) {
+    for (Eigen::Index j = 0; j < 8; ++j) {
       const auto controls = batch.controls.middleCols(2 * j, 2);
       const Values values = planner.rollout(initial, controls, field);
       errors[j] = graph.error(values);
@@ -198,7 +198,7 @@ TEST(SamplingPlanner, FactoredGaussianMPPI) {
                                     graph, initial, batch.controls, field)));
     const Vector weights = (-2. * errors.array()).exp();
     Matrix mean = Matrix::Zero(1, 2);
-    for (size_t j = 0; j < 8; ++j)
+    for (Eigen::Index j = 0; j < 8; ++j)
       mean +=
           (weights[j] / weights.sum()) * batch.controls.middleCols(2 * j, 2);
     expected.mean = mean;
@@ -305,29 +305,42 @@ TEST(SamplingPlanner, CandidateScoringThreadAffinity) {
 /* ************************************************************************* */
 namespace configurable_proposals {
 
+// Shared 2-step scalar integrator helpers to avoid repeating test setup.
+Vector1 integrator(const Vector1&, const Vector1& u) { return u; }
+
+Values integratorValues(double x0, double u0 = 0., double u1 = 0.) {
+  Values values;
+  values.insert(X(0), Vector1{x0});
+  values.insert(U(0), Vector1{u0});
+  values.insert(U(1), Vector1{u1});
+  return values;
+}
+
+NonlinearFactorGraph terminalPriorGraph(double target) {
+  NonlinearFactorGraph graph;
+  graph.addPrior(X(2), Vector1{target}, noiseModel::Unit::Create(1));
+  return graph;
+}
+
 // Repeated iterate calls and optimize use the same draws, retained state and
 // manifold rollout for each supported proposal and search pairing.
 TEST(SamplingPlanner, IndependentProposalsAndAlgorithms) {
   const SamplingPlanner<Vector1, Vector1> planner({X(0), X(1), X(2)},
                                                   {U(0), U(1)}, 0.5);
-  Values initial;
-  initial.insert(X(0), Vector1{0.});
-  initial.insert(U(0), Vector1{0.});
-  initial.insert(U(1), Vector1{0.});
-  NonlinearFactorGraph graph;
-  graph.addPrior(X(2), Vector1{1.}, noiseModel::Unit::Create(1));
-  const auto dynamics = [](const Vector1&, const Vector1& u) { return u; };
+  const Values initial = integratorValues(0.);
+  const NonlinearFactorGraph graph = terminalPriorGraph(1.);
   const auto compare = [&](auto proposal, const auto& algorithm) {
     auto sameSeed = proposal;
     const auto plan =
-        planner.optimize(graph, initial, dynamics, sameSeed, algorithm, 3);
+        planner.optimize(graph, initial, integrator, sameSeed, algorithm, 3);
     auto search = proposal.initialize(planner.nominalControls(initial));
     for (int i = 0; i < 3; ++i)
-      planner.iterate(graph, initial, dynamics, proposal, algorithm, search);
+      planner.iterate(graph, initial, integrator, proposal, algorithm, search);
     EXPECT_LONGS_EQUAL(3, search.iteration);
-    EXPECT(assert_equal(plan, planner.rollout(initial, search.mean, dynamics)));
-    EXPECT(graph.error(plan) <
-           graph.error(planner.rollout(initial, Matrix::Zero(1, 2), dynamics)));
+    EXPECT(
+        assert_equal(plan, planner.rollout(initial, search.mean, integrator)));
+    EXPECT(graph.error(plan) < graph.error(planner.rollout(
+                                   initial, Matrix::Zero(1, 2), integrator)));
   };
   const auto compareFittable = [&](const auto& proposal) {
     compare(proposal, MPPI());
@@ -372,7 +385,7 @@ TEST(SamplingPlanner, GaussianLikelihoodUpdate) {
   EXPECT(assert_equal((Matrix{{1., 2., 2., 0., -1., 1.}}), batch.controls));
   EXPECT(assert_equal(Vector3(-1.25, 0.25, 0.75), batch.logWeightOffsets));
   const Vector3 costs{0.25, 0.25, 2.};
-  for (int j = 0; j < 3; ++j)
+  for (Eigen::Index j = 0; j < 3; ++j)
     EXPECT_DOUBLES_EQUAL(
         costs[j],
         graph.error(planner.rollout(
@@ -418,7 +431,7 @@ TEST(ControlProposals, SpectralColor) {
   const Matrix raw = white.sample(state, {}, 1., false).controls;
   const auto energy = [](const Matrix& samples) {
     double total = 0.;
-    for (int j = 0; j < 128; ++j)
+    for (Eigen::Index j = 0; j < 128; ++j)
       total +=
           (samples.middleCols(31 * j + 1, 30) - samples.middleCols(31 * j, 30))
               .squaredNorm();
@@ -451,7 +464,7 @@ TEST(ControlProposals, PiecewiseLinear) {
   const auto batch =
       proposal.sample(proposal.initialize(nominal), {}, 1., true);
   EXPECT(assert_equal(nominal, Matrix(batch.controls.leftCols(12))));
-  for (int j = 1; j < 8; ++j) {
+  for (Eigen::Index j = 1; j < 8; ++j) {
     const auto u = batch.controls.middleCols(12 * j, 12);
     EXPECT_LONGS_EQUAL(
         1, ((u.leftCols(10) - 2 * u.middleCols(1, 10) + u.rightCols(10))
@@ -492,7 +505,7 @@ struct FeedbackProposal : GaussianProposal {
   using GaussianProposal::GaussianProposal;
   struct Batch : ControlBatch {
     Vector1 operator()(Eigen::Index j, size_t k, const Vector1& x) const {
-      if (j == 0) return controls.col(k);
+      if (j == 0) return controls.col(static_cast<Eigen::Index>(k));
       return Vector1{-0.5 * x.x()};
     }
   };
@@ -507,14 +520,9 @@ TEST(SamplingPlanner, FeedbackCandidate) {
   FeedbackProposal proposal(Matrix1::Identity(), 2);
   const SamplingPlanner<Vector1, Vector1> planner({X(0), X(1), X(2)},
                                                   {U(0), U(1)}, 1.);
-  Values initial;
-  initial.insert(X(0), Vector1{4.});
-  initial.insert(U(0), Vector1{0.});
-  initial.insert(U(1), Vector1{0.});
-  NonlinearFactorGraph graph;
-  graph.addPrior(X(2), Vector1{0.}, noiseModel::Unit::Create(1));
-  const auto dynamics = [](const Vector1&, const Vector1& u) { return u; };
-  const auto plan = planner.optimize(graph, initial, dynamics, proposal,
+  const Values initial = integratorValues(4.);
+  const NonlinearFactorGraph graph = terminalPriorGraph(0.);
+  const auto plan = planner.optimize(graph, initial, integrator, proposal,
                                      PredictiveSampling(), 1);
   EXPECT(assert_equal(Vector1{-2.}, plan.at<Vector1>(U(0))));
   EXPECT(assert_equal(Vector1{-1.}, plan.at<Vector1>(U(1))));

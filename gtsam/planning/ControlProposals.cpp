@@ -102,14 +102,15 @@ Matrix GaussianProposal::drawNoise(Eigen::Index horizon) const {
 
 Matrix GaussianProposal::drawControls(const State& state,
                                       bool includeIncumbent) const {
-  const Eigen::Index horizon = state.mean.cols(), count = noise_.numSamples();
+  const Eigen::Index horizon = state.mean.cols(),
+                     count = static_cast<Eigen::Index>(noise_.numSamples());
   if (!horizon || state.mean.rows() != initialStddev_.size() ||
       state.stddev.rows() != state.mean.rows() ||
       state.stddev.cols() != horizon || !state.stddev.allFinite() ||
       (state.stddev.array() < 0.).any())
     throw std::invalid_argument("Proposal state has inconsistent dimensions.");
-  // Use the original sampler directly for a fixed Gaussian. This preserves
-  // seeded controls bit for bit and avoids normalizing and rescaling each draw.
+
+  // Fast path: fixed white Gaussian preserves seeded draws bit for bit.
   if (typeid(*this) == typeid(GaussianProposal) && options_.decay == 1.0 &&
       options_.zeroMeanFraction == 0.0 &&
       (state.stddev.colwise() - initialStddev_).isZero(0.0)) {
@@ -118,17 +119,25 @@ Matrix GaussianProposal::drawControls(const State& state,
       controls.leftCols(horizon) = state.mean;
     return controls;
   }
+
+  // Draw unit-marginal noise and verify batch shape.
   Matrix controls = drawNoise(horizon);
   if (controls.rows() != state.mean.rows() ||
       controls.cols() != count * horizon)
     throw std::invalid_argument(
         "Noise draws must match the control dimension and batch size.");
+
+  // Apply decayed per-step spread and center the non-zero-mean fraction.
   const Matrix scale = state.stddev * std::pow(options_.decay, state.iteration);
+  const double meanCutoff =
+      (1.0 - options_.zeroMeanFraction) * static_cast<double>(count);
   for (Eigen::Index j = 0; j < count; ++j) {
     auto sample = controls.middleCols(j * horizon, horizon);
     sample.array() *= scale.array();
-    if (j < (1.0 - options_.zeroMeanFraction) * count) sample += state.mean;
+    if (static_cast<double>(j) < meanCutoff) sample += state.mean;
   }
+
+  // Reserve candidate 0 for the nominal plan when requested.
   if (includeIncumbent || options_.includeNominal)
     controls.leftCols(horizon) = state.mean;
   return controls;
@@ -143,10 +152,13 @@ Vector GaussianProposal::logWeightOffsets(const State& state,
   const Matrix scaledMean =
       (options_.likelihoodCoefficients.asDiagonal() * state.mean).array() /
       state.stddev.array().square();
-  for (Eigen::Index j = 0; j < (1.0 - options_.zeroMeanFraction) * count; ++j)
+  const double meanCutoff =
+      (1.0 - options_.zeroMeanFraction) * static_cast<double>(count);
+  for (Eigen::Index j = 0; static_cast<double>(j) < meanCutoff; ++j)
     offsets[j] =
         -(scaledMean.array() *
-          (controls.middleCols(j * horizon, horizon) - 0.5 * state.mean).array())
+          (controls.middleCols(j * horizon, horizon) - 0.5 * state.mean)
+              .array())
              .sum();
   return offsets;
 }
@@ -192,12 +204,16 @@ ColoredNoiseProposal::ColoredNoiseProposal(const Matrix& covariance,
 Matrix ColoredNoiseProposal::drawNoise(Eigen::Index horizon) const {
   Matrix noise = GaussianProposal::drawNoise(horizon);
   if (horizon == 1 || exponent_ == 0) return noise;
+
+  // Build 1/f^(exponent/2) amplitude weights normalized to unit marginal power.
   Vector gain(horizon);
   for (Eigen::Index k = 0; k < horizon; ++k) {
     const auto frequency = std::max<Eigen::Index>(1, std::min(k, horizon - k));
     gain[k] = std::pow(frequency, -0.5 * exponent_);
   }
-  gain *= std::sqrt(horizon / gain.squaredNorm());
+  gain *= std::sqrt(static_cast<double>(horizon) / gain.squaredNorm());
+
+  // Shape each candidate channel independently in the frequency domain.
   Eigen::FFT<double> fft;
   Eigen::VectorXcd spectrum;
   Vector series(horizon);
@@ -289,40 +305,56 @@ ControlBatch PiecewiseLinearProposal::sampleImpl(const State& state,
                                                  bool incumbent) const {
   if (!mixture_)
     return GaussianProposal::sampleImpl(state, initial, dt, incumbent);
+
   const auto& p = *mixture_;
   if (!state.stddev.size()) {
     auto initialized = initialize(state.mean);
     initialized.iteration = state.iteration;
     return sampleImpl(initialized, initial, dt, incumbent);
   }
-  const Eigen::Index horizon = state.mean.cols(), count = noise_.numSamples();
+
+  const Eigen::Index horizon = state.mean.cols(),
+                     count = static_cast<Eigen::Index>(noise_.numSamples());
   if (!horizon || state.mean.rows() != p.amplitude.size() ||
       state.stddev.rows() != state.mean.rows() ||
       state.stddev.cols() != horizon ||
       p.fixedPrefix > static_cast<size_t>(horizon))
     throw std::invalid_argument(
         "Invalid motion primitive horizon or fixed prefix.");
+
   const auto prefix = static_cast<Eigen::Index>(p.fixedPrefix);
+  const double horizonD = static_cast<double>(horizon);
+  const double countD = static_cast<double>(count);
   Matrix controls(state.mean.rows(), count * horizon);
+
+  // Pre-generate colored perturbations only when that mixture slice is active.
   Matrix colored;
   if (p.coloredFraction > 0) colored = ColoredNoiseProposal::drawNoise(horizon);
-  std::poisson_distribution<size_t> switches(0.5 * segments_);
+  std::poisson_distribution<size_t> switches(0.5 *
+                                             static_cast<double>(segments_));
   std::uniform_real_distribution<double> uniform(0., 1.);
+
   for (Eigen::Index j = 0; j < count; ++j) {
     auto sample = controls.middleCols(j * horizon, horizon);
     if (j == 0) {
+      // Slot 0 always preserves the incumbent trajectory.
       sample = state.mean;
     } else if (j == 1) {
+      // Slot 1 reserves an all-zero braking/idle primitive.
       sample.setZero();
-    } else if (j < p.coloredFraction * count) {
+    } else if (static_cast<double>(j) < p.coloredFraction * countD) {
+      // Colored perturbations around the incumbent.
       sample = state.mean.array() +
                p.coloredScale * state.stddev.array() *
                    colored.middleCols(j * horizon, horizon).array();
     } else {
-      const bool shifted = j < (p.coloredFraction + p.shiftedFraction) * count;
+      // Bounded piecewise-linear primitives (either shifted or absolute).
+      const bool shifted = static_cast<double>(j) <
+                           (p.coloredFraction + p.shiftedFraction) * countD;
       for (Eigen::Index row = 0; row < sample.rows(); ++row) {
+        // Sample sorted interior switch times in (start, 1).
         const size_t knots = std::min(segments_, switches(knotGenerator_));
-        const double start = static_cast<double>(prefix) / horizon;
+        const double start = static_cast<double>(prefix) / horizonD;
         std::vector<double> times{start};
         for (size_t i = 0; i < knots; ++i) {
           const double time = uniform(knotGenerator_);
@@ -330,6 +362,8 @@ ControlBatch PiecewiseLinearProposal::sampleImpl(const State& state,
         }
         std::sort(times.begin(), times.end());
         times.push_back(1.);
+
+        // Interpolate uniform knot values across each time segment.
         auto level = [&] {
           return p.amplitude[row] * (2 * uniform(knotGenerator_) - 1);
         };
@@ -339,7 +373,7 @@ ControlBatch PiecewiseLinearProposal::sampleImpl(const State& state,
         double right = level();
         size_t edge = 0;
         for (Eigen::Index k = prefix; k < horizon; ++k) {
-          const double t = static_cast<double>(k) / horizon;
+          const double t = static_cast<double>(k) / horizonD;
           while (t >= times[edge + 1]) {
             ++edge;
             left = right;
@@ -353,8 +387,10 @@ ControlBatch PiecewiseLinearProposal::sampleImpl(const State& state,
         }
       }
     }
+    // Lock the requested prefix to the incumbent controls.
     sample.leftCols(prefix) = state.mean.leftCols(prefix);
   }
+
   Vector offsets = logWeightOffsets(state, controls);
   return {std::move(controls), std::move(offsets)};
 }
@@ -362,16 +398,20 @@ ControlBatch PiecewiseLinearProposal::sampleImpl(const State& state,
 Matrix PiecewiseLinearProposal::drawNoise(Eigen::Index horizon) const {
   Matrix noise = GaussianProposal::drawNoise(horizon);
   if (static_cast<size_t>(horizon - 1) <= segments_) return noise;
+
+  // Pick random interior knots per candidate and linearly interpolate noise.
   std::vector<Eigen::Index> interior(horizon - 2);
   for (Eigen::Index j = 0; j < noise.cols(); j += horizon) {
     std::iota(interior.begin(), interior.end(), 1);
     std::shuffle(interior.begin(), interior.end(), knotGenerator_);
-    std::sort(interior.begin(), interior.begin() + segments_ - 1);
+    std::sort(interior.begin(),
+              interior.begin() + static_cast<std::ptrdiff_t>(segments_ - 1));
     Eigen::Index left = 0;
     for (size_t i = 0; i < segments_; ++i) {
       const Eigen::Index right = i + 1 == segments_ ? horizon - 1 : interior[i];
       for (Eigen::Index k = left + 1; k < right; ++k) {
-        const double t = static_cast<double>(k - left) / (right - left);
+        const double t =
+            static_cast<double>(k - left) / static_cast<double>(right - left);
         noise.col(j + k) =
             (1.0 - t) * noise.col(j + left) + t * noise.col(j + right);
       }
@@ -402,7 +442,8 @@ SmoothControlProposal::Batch SmoothControlProposal::sample(
   if (incumbent || includesNominal())
     batch.derivatives.leftCols(state.mean.cols()).setZero();
   batch.controls =
-      state.mean.replicate(1, noise_.numSamples()) + dt * batch.derivatives;
+      state.mean.replicate(1, static_cast<Eigen::Index>(noise_.numSamples())) +
+      dt * batch.derivatives;
   batch.logWeightOffsets = logWeightOffsets(state, batch.controls);
   return batch;
 }
