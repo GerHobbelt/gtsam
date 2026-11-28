@@ -44,6 +44,7 @@ MODULE_DEPENDENCIES = {
 
 # Existing upward includes. Keep each exception scoped to one file and header.
 MODULE_INCLUDE_EXCEPTIONS = {
+    # Version-gated 4.3 compatibility paths for the Kruskal header move.
     ("gtsam/base/kruskal-inl.h", "gtsam/inference/kruskal-inl.h"),
     ("gtsam/base/kruskal.h", "gtsam/inference/kruskal.h"),
     ("gtsam/base/numericalDerivative.h", "gtsam/nonlinear/Values.h"),
@@ -77,17 +78,6 @@ MODULE_INCLUDE_EXCEPTIONS = {
     ("gtsam/nonlinear/NonlinearFactorGraph.cpp", "gtsam/geometry/Pose2.h"),
     ("gtsam/nonlinear/NonlinearFactorGraph.cpp", "gtsam/geometry/Pose3.h"),
     ("gtsam/nonlinear/NonlinearFactorGraph.h", "gtsam/geometry/Point2.h"),
-    # Existing exported WNOA instantiations.
-    ("gtsam/nonlinear/WnoaFactorGraph.cpp", "gtsam/geometry/Point1.h"),
-    ("gtsam/nonlinear/WnoaFactorGraph.cpp", "gtsam/geometry/Point2.h"),
-    ("gtsam/nonlinear/WnoaFactorGraph.cpp", "gtsam/geometry/Point3.h"),
-    ("gtsam/nonlinear/WnoaFactorGraph.cpp", "gtsam/geometry/Pose2.h"),
-    ("gtsam/nonlinear/WnoaFactorGraph.cpp", "gtsam/geometry/Pose3.h"),
-    ("gtsam/nonlinear/WnoaInterpolator.cpp", "gtsam/geometry/Point1.h"),
-    ("gtsam/nonlinear/WnoaInterpolator.cpp", "gtsam/geometry/Point2.h"),
-    ("gtsam/nonlinear/WnoaInterpolator.cpp", "gtsam/geometry/Point3.h"),
-    ("gtsam/nonlinear/WnoaInterpolator.cpp", "gtsam/geometry/Pose2.h"),
-    ("gtsam/nonlinear/WnoaInterpolator.cpp", "gtsam/geometry/Pose3.h"),
     ("gtsam/nonlinear/utilities.h", "gtsam/geometry/Point2.h"),
     ("gtsam/nonlinear/utilities.h", "gtsam/geometry/Point3.h"),
     ("gtsam/nonlinear/utilities.h", "gtsam/geometry/Pose2.h"),

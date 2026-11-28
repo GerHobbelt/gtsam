@@ -38,6 +38,34 @@ by following the dependencies in this table. For example,
 `nonlinear` can include `linear`, `symbolic`, `inference`, and `base`
 directly. `hybrid` can use both the discrete and nonlinear stacks.
 
+Arrows point from an including module to its immediate dependencies. SfM,
+SAM, SLAM, and navigation form the application tier, with arrows showing
+their dependencies within that tier.
+
+```mermaid
+flowchart TD
+    subgraph APP["Application tier"]
+        SFM["sfm"] --> SLAM["slam"]
+        NAV["navigation"] --> SLAM
+        SLAM --> SAM["sam"]
+    end
+    SAM --> CON["constrained"]
+    CERT["certifiable"] --> CON
+    CON --> NL["nonlinear"]
+    CON --> GEO["geometry"]
+    BP["basis, planning"] --> NL
+    BP --> GEO
+    HYB["hybrid"] --> NL
+    HYB --> GEO
+    HYB --> DIS["discrete"]
+    NL --> LIN["linear"]
+    LIN --> SYM["symbolic"]
+    SYM --> INF["inference"]
+    GEO --> INF
+    DIS --> INF
+    INF --> BASE["base"]
+```
+
 | Including module | Immediate dependencies |
 | --- | --- |
 | `base` | None |
@@ -68,11 +96,12 @@ benchmarks, documentation, and wrapper glue can compose modules freely within
 the other stable/experimental boundaries described below.
 
 Nonlinear factors should use manifold traits for operations on their value
-types. WNOA templates follow this pattern. Concrete geometry types are included
-by their callers and by the source files that provide exported WNOA graph and
-interpolator instantiations. The existing Graphviz layout recognizes concrete
-poses to place nodes. A future layout interface could accept a position
-callback, with a SLAM adapter providing the existing pose and point handling.
+types. The generic WNOA graph and interpolator live in `nonlinear`. Their
+explicit instantiations live in `sam`, which can include both the templates
+and the concrete geometry types. The existing Graphviz layout recognizes
+concrete poses to place nodes. A future layout interface could accept a
+position callback, with a SLAM adapter providing the existing pose and point
+handling.
 
 ## Estimation and optimization
 
